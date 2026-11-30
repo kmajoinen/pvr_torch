@@ -8,6 +8,9 @@ training state), so moving them here is a pure reorganization.
 The SAC network/update math is adapted from CleanRL's
 sac_continuous_action.py (https://github.com/vwxyzjn/cleanrl, MIT license).
 """
+import os
+import sys
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -65,8 +68,101 @@ def _register_env_ids(env_id: str) -> None:
                 "building its envs fails in reset_mocap_welds. Install the pinned version: "
                 "pip install mujoco==3.8.1 (requirements.txt)")
         import metaworld  # noqa: F401  (registers "Meta-World/MT1" etc.)
+    elif env_id.startswith("MiniWorld"):
+        _import_miniworld()
+    elif env_id.startswith("Vizdoom"):
+        from vizdoom import gymnasium_wrapper  # noqa: F401  (registers "Vizdoom*-v1" ids)
+    elif env_id.startswith("Craftium"):
+        import craftium  # noqa: F401  (registers "Craftium/*-v0" ids)
     elif env_id not in gym.registry:
         import gymnasium_robotics  # noqa: F401  (registers AdroitHand*/FrankaKitchen ids)
+
+
+def _import_miniworld() -> None:
+    """MiniWorld renders through pyglet, whose GL context by default comes from
+    an (invisible) X window. Without a display, switch pyglet to headless EGL
+    before anything imports pyglet.gl: miniworld's own switch
+    (PYOPENGL_PLATFORM=egl) comes too late, as miniworld 2.1.0 imports
+    pyglet.gl -- which opens that window -- before reading it. Needs libGLU
+    (any mode) and libEGL (headless): apt libglu1-mesa libegl1."""
+    if "pyglet.gl" not in sys.modules and (
+            not os.environ.get("DISPLAY") or os.environ.get("PYOPENGL_PLATFORM") == "egl"):
+        import pyglet
+        pyglet.options["headless"] = True
+    import miniworld  # noqa: F401  (registers "MiniWorld-*-v0" ids)
+
+
+class _GoalSuccess(gym.Wrapper):
+    """Records reaching the goal as info["success"] for evaluate(), in tasks
+    that end (terminated) only there; time limits are truncations (the
+    adapters keep them out of terminated), so terminated alone marks the goal
+    -- also when it's reached on the last step, where MiniWorld reports both
+    terminated and truncated. MiniWorld's
+    navigation tasks and ViZDoom's MyWayHome pay a positive reward on that
+    step, which is also required (a MiniWorld task where the episode can end
+    otherwise pays nothing). Craftium's Room and SmallRoom pay -1 there as on
+    every other step: any_reward=True. Wraps the adapters, so it sees their
+    corrected flags (ViZDoom reports timeouts as terminated too)."""
+
+    def __init__(self, env, any_reward: bool = False):
+        super().__init__(env)
+        self.any_reward = any_reward
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        hit = terminated and (self.any_reward or reward > 0)
+        return obs, reward, terminated, truncated, {**info, "success": bool(hit)}
+
+
+class _VizDoomAdapter(gym.Wrapper):
+    """Three fixes for ViZDoom's Gymnasium envs (vizdoom 1.3):
+      - observations are a Dict (the screen, plus game variables, depth, ...
+        as the scenario's config enables them): keep the screen, (H, W, 3)
+        uint8 -- the agent sees pixels only.
+      - at the scenario's timeout, step() reports terminated=True as well as
+        truncated=True. Clear terminated, so the agent bootstraps through a
+        timeout as it does through any other env's time limit.
+      - once an episode has ended there is no game state, and the final
+        observation is all zeros. Return the last frame instead: the agent
+        bootstraps from it after a timeout, and a black frame is one it never
+        sees otherwise."""
+
+    def __init__(self, env):
+        super().__init__(env)
+        self.observation_space = env.observation_space["screen"]
+        self._last = None
+
+    def reset(self, **kwargs):
+        obs, info = self.env.reset(**kwargs)
+        self._last = obs["screen"]
+        return self._last, info
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        if self.env.unwrapped.state is not None:
+            self._last = obs["screen"]
+        return self._last, reward, terminated and not truncated, truncated, info
+
+
+class _CraftiumAdapter(gym.Wrapper):
+    """Two fixes for Craftium (0.0.1), which runs Luanti as a subprocess:
+      - headless, it starts that process with env={"SDL_VIDEODRIVER":
+        "offscreen"}: the whole environment replaced, so LD_LIBRARY_PATH (a
+        cluster module's libraries, a local libEGL) is gone and Luanti can't
+        find EGL ("Could not create window and context!" in the run
+        directory's stderr.txt, then a socket timeout here). Pass this
+        process's environment on, plus that variable.
+      - the subprocess runs in its own session, so it outlives a crash of
+        this process: close the env at exit (which also deletes its run
+        directory, luanti-run-* in the working directory)."""
+
+    def __init__(self, env):
+        super().__init__(env)
+        mt = env.unwrapped.mt
+        if mt.proc_env is not None:
+            mt.proc_env = {**os.environ, **mt.proc_env}
+        import atexit
+        atexit.register(self.close)
 
 
 class _MetaWorldAdapter(gym.Wrapper):
@@ -148,10 +244,25 @@ class _AdroitRewardFix(gym.Wrapper):
         return obs, reward - 0.2 * float(np.linalg.norm(palm - target)), terminated, truncated, info
 
 
+# Navigation tasks that end only at their goal, so ending is success
+# (_GoalSuccess). The rest of ViZDoom's and Craftium's tasks end on death too,
+# or don't end at all: no success metric.
+_GOAL_ONLY_VIZDOOM = ("VizdoomMyWayHome",)
+_GOAL_ONLY_CRAFTIUM = ("Craftium/Room", "Craftium/SmallRoom")
+
+
 def _make(env_id: str, **kwargs):
     env = gym.make(env_id, **kwargs)
     if "Meta-World" in env_id:
         return _MetaWorldAdapter(env)
+    if env_id.startswith("MiniWorld"):
+        return _GoalSuccess(env)
+    if env_id.startswith("Vizdoom"):
+        env = _VizDoomAdapter(env)
+        return _GoalSuccess(env) if env_id.startswith(_GOAL_ONLY_VIZDOOM) else env
+    if env_id.startswith("Craftium"):
+        env = _CraftiumAdapter(env)
+        return _GoalSuccess(env, any_reward=True) if env_id.startswith(_GOAL_ONLY_CRAFTIUM) else env
     task = env_id.split("-")[0].replace("Dense", "")
     if task in _ADROIT_REACH_TERM and not getattr(env.unwrapped, "sparse_reward", False) \
             and _adroit_reward_is_buggy():
@@ -212,6 +323,35 @@ def _make_gym(env_id: str, image_size: int, action_repeat: int = 1, wrappers=(),
     return ResizeObservation(env, (image_size, image_size))
 
 
+def _make_frames(env_id: str, image_size: int, action_repeat: int = 1, wrappers=(), **env_kwargs):
+    """Envs whose observations already are camera frames: the first-person
+    navigation envs (MiniWorld, ViZDoom, Craftium). Craftium renders at
+    image_size directly, MiniWorld 4:3 at image_size high (obs_width/
+    obs_height; env.kwargs can override them), ViZDoom at its scenario's
+    screen_resolution (320x240 for the bundled scenarios;
+    env.kwargs.screen_resolution, e.g. RES_640X480). Frames that aren't
+    image_size square are resized to it -- squashed, as BipedalWalker's, not
+    cropped. Their own frame skips (ViZDoom frame_skip,
+    Craftium frameskip; env.kwargs) skip rendering the frames in between,
+    which algo.action_repeat doesn't."""
+    from gymnasium.wrappers import ResizeObservation
+
+    _register_env_ids(env_id)
+    if env_id.startswith("MiniWorld"):
+        # MiniWorld fixes the vertical field of view (60 degrees) and derives
+        # the horizontal one from the frame's aspect ratio: a square frame
+        # would show 60 degrees across instead of the ~75 of its native 4:3
+        # (80x60). Render 4:3 and squash, as ViZDoom's 4:3 frames are.
+        env_kwargs = {"obs_width": image_size * 4 // 3, "obs_height": image_size, **env_kwargs}
+    elif env_id.startswith("Craftium"):
+        # Square, as Craftium's own tasks (64x64).
+        env_kwargs = {"obs_width": image_size, "obs_height": image_size, **env_kwargs}
+    env = _repeat(_wrap(_make(env_id, **env_kwargs), wrappers), action_repeat)
+    if env.observation_space.shape[:2] != (image_size, image_size):
+        env = ResizeObservation(env, (image_size, image_size))
+    return env
+
+
 def _make_state(env_id: str, image_size: int, action_repeat: int = 1, wrappers=(), **env_kwargs):
     _register_env_ids(env_id)
     # FlattenObservation: dm_control/FrankaKitchen/etc emit Dict observations
@@ -225,6 +365,7 @@ ENV_BUILDERS = {
     "dmc": _make_dmc,
     "carracing": _make_carracing,
     "gym": _make_gym,
+    "frames": _make_frames,
     "state": _make_state,
 }
 
@@ -271,6 +412,12 @@ def make_env(cfg: DictConfig, embedding_net=None, wrap_encoder: bool = True):
     (embedding.frame_fusion, see EmbeddingNet): `random` can take it as one
     wide input; pretrained backbones encode each frame and fuse the outputs.
     """
+    if cfg.env.id.startswith("Craftium") and not cfg.env.get("allow_wallclock_dynamics", False):
+        raise ValueError(
+            "Craftium's movement per action depends on wall-clock frame time (Luanti has no fixed "
+            "time step): results change with encoder speed and hardware, and within a run between "
+            "fast (warm-up, evaluation) and slow (training) steps. See RUNNING_EXPERIMENTS.md "
+            "(Environments, craftium_pixels.yaml); env.allow_wallclock_dynamics=true runs it anyway.")
     env = ENV_BUILDERS[cfg.env.builder](
         cfg.env.id, cfg.env.get("image_size", 84),
         action_repeat=int(cfg.algo.get("action_repeat", 1)),
@@ -386,6 +533,15 @@ def _success_fn_for(env_id: str):
         # info["success"] is per step (float 0/1); an episode succeeds if the
         # task was ever completed, Meta-World's own evaluation convention.
         return lambda infos: float(any(i.get("success", 0.0) > 0 for i in infos))
+    if env_id.startswith(("HandManipulate", "HandReach")):
+        # Shadow Dexterous Hand: info["is_success"] per step (goal within
+        # tolerance). These tasks never end early, so success is judged at the
+        # last step -- the hand still holds the goal when time runs out -- as
+        # in the papers reporting them, not at any step.
+        return lambda infos: float(infos[-1].get("is_success", 0.0) > 0)
+    if env_id.startswith(("MiniWorld",) + _GOAL_ONLY_VIZDOOM + _GOAL_ONLY_CRAFTIUM):
+        # info["success"] from _GoalSuccess: the goal was reached.
+        return lambda infos: float(any(i.get("success", False) for i in infos))
     if "FrankaKitchen" in env_id:
         # No boolean success field at all -- FrankaKitchen is a composite
         # multi-subtask env. info carries tasks_to_complete (remaining) and

@@ -66,6 +66,7 @@ from src.encoder_config import (
 from src.losses import total_aux_loss
 from src.rl.buffer import ReplayBuffer
 from src.rl.common import (
+    eval_episodes,
     EncoderOptim,
     Encoding,
     buffer_options,
@@ -228,10 +229,7 @@ def main(cfg: DictConfig) -> None:
             ckpt.update(encoder_record(cfg, embedding_net))
         return ckpt
 
-    # The same evaluation episodes (reset seeds) at every evaluation, and for
-    # every run with this seed: encoders compare on the same start states, and
-    # each training seed gets its own set (as in train_discrete.py).
-    eval_seeds = [int(s) for s in np.random.default_rng([cfg.seed, 1]).integers(2**31, size=a.n_episodes_test)]
+    n_eval, eval_seeds = eval_episodes(cfg)   # fixed reset seeds; env.n_episodes_test overrides algo's
 
     def run_eval(global_step, timing_only=False):
         nonlocal best_eval_return
@@ -239,7 +237,7 @@ def main(cfg: DictConfig) -> None:
             stats = evaluate(
                 lambda o: to_env(actor.mean_action(o)),
                 eval_env,
-                a.n_episodes_test,
+                n_eval,
                 device,
                 encode_fn=E.encode_single if pixels_in_buffer else None,
                 success_fn=_success_fn_for(cfg.env.id),

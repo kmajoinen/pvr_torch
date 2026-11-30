@@ -1,0 +1,36 @@
+# Shadow Dexterous Hand (Gymnasium-Robotics 1.4.2; Plappert et al. 2018) from
+# rendered frames. BlockRotateZ: turn the block in the hand to a random target
+# angle about z (its position is ignored); 20 continuous actions
+# (train_sac.py, train_xqc.py, train_drqv2.py); 100 steps, never terminated.
+# The target is drawn in the frame as a translucent copy beside the hand, so
+# the frames show the goal (camera: see default_camera_config below). Dense reward (-distance to the goal): the sparse
+# ids (no "Dense") pay -1 until success and need HER, which no agent here has.
+# Success: info["is_success"] at the last step (the success rate reported for
+# these tasks), not at any step. Velocities aren't in a single frame:
+# ++embedding.frame_stack=3, as on DMC. Other tasks: override the id, e.g.
+#   python train_xqc.py env=shadow_hand_pixels env.id=HandManipulateEggRotateDense-v1 env.name=shadow_egg_rotate
+# for the Block and Egg Rotate tasks (Rotate, RotateZ, RotateXYZ) and
+# HandReachDense-v3 (its target spheres are a few pixels wide below ~128 px),
+# which this camera was checked on. The Full tasks (target anywhere around the
+# hand) and the Pen Rotate tasks (a long target beside it) need other cameras:
+# env=shadow_hand_full_pixels, env=shadow_hand_pen_pixels.
+name: shadow_block_rotate_z
+builder: gym
+id: HandManipulateBlockRotateZDense-v1
+image_size: 224
+kwargs:
+  width: ${..image_size}      # render directly at the frame size
+  height: ${..image_size}
+  # Camera centred between the held object and the target, closer than the
+  # env's default (which looks at the palm, distance 0.5). The Rotate tasks
+  # draw their target 0.15 m beside the object, and the default view puts it
+  # against the right edge: the encoders' Resize(256) + CenterCrop(224) then
+  # cut ~1/3 of it (BlockRotateZ, 40 goals), and random_shift more. Here the
+  # target, the held object and the fingertips stay inside the central 78%
+  # (crop + shift margin), at reset and after 10 neutral steps, for every
+  # seed measured (40 per task; tests/test_shadow_hand.py).
+  default_camera_config:
+    distance: 0.45
+    azimuth: 55.0
+    elevation: -25.0
+    lookat: [1.08, 0.90, 0.16]

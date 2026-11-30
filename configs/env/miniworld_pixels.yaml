@@ -1,0 +1,18 @@
+# MiniWorld (Farama miniworld 2.1.0) from its first-person frames, rendered
+# 4:3 at image_size high and squashed to square (its horizontal field of view
+# follows the aspect ratio: square frames would narrow it from ~75 to 60 deg). FourRooms: agent and red box placed at random in four connected
+# rooms; reward 1 - 0.2 * steps / 250 on reaching the box (the episode ends
+# there), else 0; 250 steps. Success: the box was reached. Three discrete
+# actions (turn left, turn right, move forward): train_discrete.py. Other
+# tasks: override the id, as with dm_control:
+#   python train_discrete.py env=miniworld_pixels env.id=MiniWorld-MazeS3Fast-v0 env.name=miniworld_maze_s3_fast
+# Navigation ids: Hallway, OneRoom, OneRoomS6(Fast), TMaze(Left|Right),
+# YMaze(Left|Right), ThreeRooms, WallGap, Maze, MazeS2, MazeS3, MazeS3Fast.
+# Without a display, renders through EGL (src/sac_utils.py _import_miniworld);
+# needs libGLU and libEGL (apt libglu1-mesa libegl1; on Triton conda-forge's
+# libglu in the conda env). Run scripts: export PYOPENGL_PLATFORM=egl, so a
+# DISPLAY exported from an X-forwarded login doesn't select X on the node.
+name: miniworld_fourrooms
+builder: frames
+id: MiniWorld-FourRooms-v0
+image_size: 224

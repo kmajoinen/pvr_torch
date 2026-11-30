@@ -30,3 +30,7 @@ replay/
 # papers
 xqc.pdf
 *:Zone.Identifier
+
+# ViZDoom writes these into the directory it's launched from
+_vizdoom.ini
+_vizdoom/

@@ -1,0 +1,17 @@
+# ViZDoom (vizdoom 1.3.3) from the screen buffer only, rendered at the
+# scenario's 320x240 and resized to image_size. MyWayHome: find the vest in a
+# maze of rooms from a random start; +1 on reaching it, -0.0001 per tic; 2100
+# tics (525 steps at frame_skip 4). Success: the vest was reached (MyWayHome
+# ends only there; other scenarios have no success metric).
+# Discrete actions (no-op plus one button at a time): train_discrete.py.
+# frame_skip is ViZDoom's own (the skipped tics aren't rendered), so leave
+# algo.action_repeat at 1. Other scenarios: override the id, e.g.
+#   python train_discrete.py env=vizdoom_pixels env.id=VizdoomHealthGathering-v1 env.name=vizdoom_health_gathering
+# Timeouts are truncations and the last frame stands in for ViZDoom's black
+# final frame (src/sac_utils.py _VizDoomAdapter).
+name: vizdoom_my_way_home
+builder: frames
+id: VizdoomMyWayHome-v1
+image_size: 224
+kwargs:
+  frame_skip: 4

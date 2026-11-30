@@ -1,0 +1,18 @@
+# Shadow Dexterous Hand, Full tasks (see shadow_hand_pixels.yaml): move and
+# rotate the object to a target pose; the target appears anywhere around the
+# hand, not beside it, so the camera centres on the hand, a little farther out.
+# Checked like the base config (target, object, fingertips inside the central
+# 78% for every seed) on Block, Egg and Pen Full. Other tasks: override the
+# id and the name (runs are logged and saved under env.name), e.g.
+#   python train_xqc.py env=shadow_hand_full_pixels env.id=HandManipulateEggFullDense-v1 env.name=shadow_egg_full
+#   (Pen: env.id=HandManipulatePenFullDense-v1 env.name=shadow_pen_full)
+defaults:
+  - shadow_hand_pixels
+  - _self_
+
+name: shadow_block_full
+id: HandManipulateBlockFullDense-v1
+kwargs:
+  default_camera_config:
+    distance: 0.5
+    lookat: [1.03, 0.90, 0.16]

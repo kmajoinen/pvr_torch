@@ -294,6 +294,17 @@ def encode_replay_batch(E: Encoding, stack: EncoderStack, enc, eo: "EncoderOptim
 # Logging, wandb and checkpoints
 # ------------------------------------------------------------------------------
 
+def eval_episodes(cfg) -> tuple:
+    """(n, seeds): how many evaluation episodes, and their reset seeds.
+    env.n_episodes_test, when an env config sets it, overrides
+    algo.n_episodes_test: an evaluation episode costs very different amounts
+    in different envs (Craftium: up to 1000 slow steps). The seeds are the same
+    at every evaluation and for every run with this seed: encoders compare on
+    the same start states, and each training seed gets its own set."""
+    n = int(cfg.env.get("n_episodes_test") or cfg.algo.n_episodes_test)
+    return n, [int(s) for s in np.random.default_rng([cfg.seed, 1]).integers(2**31, size=n)]
+
+
 def log_episode(info, step: int, wandb) -> None:
     ep = info.get("episode")
     if ep is None:

@@ -20,6 +20,14 @@ opencv-python-headless==5.0.0.93
 git+https://github.com/sparisi/gym_gridworlds   # FourRooms (configs/env/fourrooms_pixels.yaml)
 metaworld==3.0.0               # Meta-World (configs/env/metaworld_*.yaml); 3.1.x pins mujoco==3.3.0, and
                                #   MuJoCo 4 breaks it (reset_mocap_welds): keep the mujoco pin above
+miniworld==2.1.0               # MiniWorld (configs/env/miniworld_pixels.yaml); pulls pyglet<2. Needs
+                               #   libGLU, plus libEGL without a display (apt libglu1-mesa libegl1)
+vizdoom==1.3.3                 # ViZDoom (configs/env/vizdoom_pixels.yaml); wheels for x86_64 and aarch64
+# Craftium (configs/env/craftium_pixels.yaml): not on PyPI, and its wheel pins
+# gymnasium==0.29.1 -- install without dependencies, then its two others.
+# x86_64 wheels only (cp311-cp314); needs libEGL:
+#   pip install --no-deps https://github.com/mikelma/craftium/releases/download/v0.0.1/craftium-0.0.1-cp311-cp311-manylinux_2_28_x86_64.whl
+#   pip install pygame PyYAML
 # BipedalWalker and CarRacing need Box2D: install the prebuilt wheel, which
 # needs no swig or compiler (box2d-py's source build fails on Python 3.11):
 #   pip install --only-binary :all: Box2D

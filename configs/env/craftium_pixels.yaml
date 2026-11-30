@@ -1,0 +1,37 @@
+# Craftium (Luanti/Minetest; craftium 0.0.1) from first-person frames,
+# rendered at image_size (Craftium's own tasks use 64x64). Room: reach the red
+# block at the far end of a closed room; -1 per step, the episode ends there;
+# 1000 steps. Success: the block was reached. Discrete actions (no-op, forward, turn left/right):
+# train_discrete.py. Other tasks: SmallRoom-v0 (easier Room), Speleo-v0
+# (descend a cave), ProcDungeons-v0 (dungeon with monsters), e.g.
+#   python train_discrete.py env=craftium_pixels env.id=Craftium/SmallRoom-v0 env.name=craftium_small_room
+# sync_mode: Luanti otherwise runs in real time, so the world would move on
+# between the agent's steps at a rate set by how fast training runs. Each env
+# is a Luanti process (its first reset takes several seconds), with a run
+# directory (luanti-run-*) in the run's output directory, deleted on close.
+# NOT BENCHMARK-READY (2026-11-30): Luanti has no fixed timestep. Each step's
+# movement scales with the wall-clock time Luanti spent on the frame (render
+# time, fps limiter), so a slower agent or node changes the dynamics: 60
+# identical actions moved the player ~3.6 blocks without pauses, ~0.4 with
+# 0.3 s pauses between steps (0.3-0.4 already with 10 ms pauses). Neither
+# sync_mode nor fps_max=100000 fixes it (src/client/client.cpp Client::step
+# and src/server.cpp use measured dtimes).
+# Room/SmallRoom reset softly (Lua reset_environment): the player goes back to
+# the start but keeps the previous episode's heading, the block moves to a new
+# random spot (Lua's RNG, seeded once per process, so reset seeds don't pick
+# episodes), and reset() returns the previous episode's last frame (the reset
+# applies one step later). n_episodes_test (overrides algo.n_episodes_test,
+# 50) caps the evaluation cost: up to 1000 steps per episode, twice with
+# eval_epsilon.
+# A run killed by SLURM (time limit: SIGTERM) leaves its luanti-run-*
+# directory behind. Needs libEGL (apt libegl1); install: requirements.txt.
+name: craftium_room
+builder: frames
+id: Craftium/Room-v0
+image_size: 224
+kwargs:
+  sync_mode: true
+n_episodes_test: 10
+# make_env refuses Craftium until it has a fixed time step (see NOT BENCHMARK-READY
+# above; RUNNING_EXPERIMENTS.md, Environments): true runs it anyway.
+allow_wallclock_dynamics: false

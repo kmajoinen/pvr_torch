@@ -1,0 +1,6 @@
+# Shadow Dexterous Hand (see shadow_hand_pixels.yaml) from state: joint
+# positions and velocities, object pose and velocity (61), plus the achieved
+# and desired goals (7 + 7), flattened to 75 numbers.
+name: shadow_block_rotate_z_state
+builder: state
+id: HandManipulateBlockRotateZDense-v1

@@ -1,0 +1,14 @@
+# Shadow Dexterous Hand, Pen Rotate tasks (see shadow_hand_pixels.yaml): the
+# pen is long, and at the base config's camera its target's tips leave the
+# region every encoder sees at some angles (0.45: in ~57% of measurements;
+# 0.5: ~18%). From 0.55 the target, the pen and the fingertips stay inside it
+# for every seed measured.
+defaults:
+  - shadow_hand_pixels
+  - _self_
+
+name: shadow_pen_rotate
+id: HandManipulatePenRotateDense-v1
+kwargs:
+  default_camera_config:
+    distance: 0.55

@@ -36,6 +36,11 @@ import os
 # Must be set before dm_control's C extension loads; EGL = GPU offscreen
 # rendering, the fast option on a GPU node. Override in the shell if needed.
 os.environ.setdefault("MUJOCO_GL", "egl")
+# MiniWorld (pyglet) renders headless through EGL when this says egl, even if
+# sbatch passed on a DISPLAY from an X-forwarded login. It follows MUJOCO_GL:
+# MuJoCo's and dm_control's OSMesa backends refuse any value but osmesa.
+# Export PYOPENGL_PLATFORM= (empty) for a window on a desktop.
+os.environ.setdefault("PYOPENGL_PLATFORM", "osmesa" if os.environ["MUJOCO_GL"] == "osmesa" else "egl")
 
 import random
 import time
@@ -55,6 +60,7 @@ from src.encoder_config import (
 from src.losses import total_aux_loss
 from src.rl.buffer import ReplayBuffer
 from src.rl.common import (
+    eval_episodes,
     EncoderOptim,
     Encoding,
     buffer_options,
@@ -158,7 +164,7 @@ def main(cfg: DictConfig) -> None:
     # Every evaluation, greedy and epsilon-greedy, resets to the same episodes
     # (FourRooms: the same start/goal pairs), so their difference and the
     # learning curve show the policy, not which episodes were drawn.
-    eval_seeds = [int(s) for s in np.random.default_rng([cfg.seed, 1]).integers(2**31, size=a.n_episodes_test)]
+    n_eval, eval_seeds = eval_episodes(cfg)
     eval_eps = float(a.get("eval_epsilon", 0.0))
     eval_gen = torch.Generator(device=device).manual_seed(cfg.seed)
 
@@ -168,13 +174,13 @@ def main(cfg: DictConfig) -> None:
         with timer.exclude("eval", timing_only=timing_only):
             eval_kw = dict(encode_fn=E.encode_single if pixels_in_buffer else None,
                            success_fn=_success_fn_for(cfg.env.id), seeds=eval_seeds)
-            stats = evaluate(greedy, eval_env, a.n_episodes_test, device, **eval_kw)
+            stats = evaluate(greedy, eval_env, n_eval, device, **eval_kw)
             log_eval(stats, step, wandb)
             # A greedy policy that bumps into one wall stays there until the time
             # limit; a little randomness shows whether the rest of it works.
             if eval_eps > 0:
                 eps_stats = evaluate(epsilon_greedy(greedy, n_actions, eval_eps, eval_gen), eval_env,
-                                     a.n_episodes_test, device, **eval_kw)
+                                     n_eval, device, **eval_kw)
                 log_eval(eps_stats, step, wandb, prefix="eval_eps", label=f"EVAL eps={eval_eps:g}")
             if stats["return_mean"] > best_eval_return and not bench_steps:
                 best_eval_return = stats["return_mean"]

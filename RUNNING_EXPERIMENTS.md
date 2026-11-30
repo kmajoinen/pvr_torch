@@ -45,13 +45,14 @@ applies to `train_drqv2.py` as well.
 
 ## Environments
 
-`train_sac.py` dispatches on `cfg.env.builder`, one of four values:
+`train_sac.py` dispatches on `cfg.env.builder`, one of five values:
 
 | builder     | function       | notes |
 |-------------|----------------|-------|
 | `dmc`       | `_make_dmc`    | dm_control via shimmy; renders pixels at `cfg.env.image_size` via dm_control's own `render_kwargs` (height/width/camera_id) |
 | `carracing` | `_make_carracing` | Gymnasium's `CarRacing-v3`, native pixel obs |
 | `gym`       | `_make_gym`    | generic pixel builder for envs with no native pixel obs and no dm_control-style render_kwargs (Adroit, FrankaKitchen) — `AddRenderObservation` at the env's default camera and native resolution (480×480 for Adroit), then resized to `image_size` before the replay buffer |
+| `frames`    | `_make_frames` | envs whose observations already are first-person frames (MiniWorld, ViZDoom, Craftium): MiniWorld and Craftium render at `image_size`, ViZDoom at its scenario's resolution (320×240), resized (squashed) to `image_size` |
 | `state`     | `_make_state`  | raw/flattened proprioceptive state (any Gym/dm_control env; `Dict` observations get auto-flattened) |
 
 Only `configs/env/*.yaml` files that have a `builder:` field work with
@@ -88,6 +89,85 @@ Only `configs/env/*.yaml` files that have a `builder:` field work with
   layouts per run, so the training and evaluation envs share them. Meta-World
   ignores reset's seed and records episode statistics itself; a small adapter
   (`src/sac_utils.py`) fixes both, so fixed evaluation seeds give fixed layouts.
+
+- `shadow_hand_*pixels.yaml` / `shadow_hand_state.yaml` (Shadow Dexterous Hand,
+  Gymnasium-Robotics; default `HandManipulateBlockRotateZDense-v1`: turn the
+  block in hand to a target angle about z). 20 continuous actions, 100-step
+  episodes that never terminate. The target is drawn into the frame as a
+  translucent copy beside the hand, so pixels show the goal. The state
+  version (75 numbers) includes the achieved and desired goals. The configs
+  use the `Dense` ids (minus the distance to the goal): the sparse ones pay
+  −1 until success and need HER, which no agent here has.
+  `eval/success_rate` is `info["is_success"]` at the last step, as these
+  tasks are usually reported (not at any step, as for Adroit and
+  Meta-World). Frames render at `env.image_size` (`env.kwargs.width/height`).
+  The config moves the camera (`env.kwargs.default_camera_config`) to between
+  the held object and the target, and closer. With the env's default view,
+  the Rotate tasks' target sits against the right edge, and the encoders'
+  `Resize(256)` + `CenterCrop(224)` cut about a third of it. Each pixel config's
+  camera keeps the target, the held object and the fingertips inside the
+  central 78% (crop plus `random_shift` margin), at reset and after neutral
+  steps, for every seed measured (`tests/test_shadow_hand.py`). The tasks
+  need three different cameras, so there are three configs:
+  - `shadow_hand_pixels.yaml`: Block and Egg Rotate (Rotate, RotateZ,
+    RotateXYZ; switch with `env.id=... env.name=...`, since runs are logged
+    under `env.name`), and `HandReachDense-v3`, whose target
+    spheres are only a few pixels wide below ~128 px.
+  - `shadow_hand_full_pixels.yaml`: the Full tasks (Block, Egg, Pen), whose
+    target appears anywhere around the hand.
+  - `shadow_hand_pen_pixels.yaml`: Pen Rotate. Nearer cameras leave the long
+    pen's tips outside what the encoders see.
+
+  Use `++embedding.frame_stack=3` for velocities, as on DMC. A task not
+  listed here hasn't been checked: run the test with it before using it.
+
+- First-person navigation, all with discrete actions (`train_discrete.py`) and
+  `builder: frames`. Each config's header lists its other tasks; switch with
+  `env.id=... env.name=...`.
+  - `miniworld_pixels.yaml` (`MiniWorld-FourRooms-v0`; `pip install miniworld==2.1.0`,
+    Farama's, not the `gym`-era forks). Reach a red box; 3 actions (turn
+    left/right, forward); `eval/success_rate` is the box reached. Frames are
+    rendered 4:3 and squashed to square: MiniWorld's horizontal field of view
+    follows the aspect ratio, so a square render would narrow it from ~75 to
+    60 degrees. Renders with OpenGL through pyglet: needs `libGLU` and, without
+    a display, `libEGL` (apt `libglu1-mesa libegl1`; on Triton, conda-forge's
+    `libglu` in the conda env; on Roihu, check `ldconfig -p | grep libGLU` on a
+    compute node first). Without `DISPLAY`, or with `PYOPENGL_PLATFORM=egl`,
+    it switches pyglet to headless EGL itself; miniworld's own switch comes
+    too late to work. Run scripts should `export PYOPENGL_PLATFORM=egl`, since
+    sbatch passes on a `DISPLAY` from an X-forwarded login.
+  - `vizdoom_pixels.yaml` (`VizdoomMyWayHome-v1`; `pip install vizdoom==1.3.3`,
+    wheels for x86_64 and aarch64, Python 3.11+). The screen buffer only;
+    `env.kwargs.frame_skip: 4` is ViZDoom's own frame skip (leave
+    `algo.action_repeat` at 1). Timeouts arrive as `terminated` and
+    `truncated` at once, with an all-black final frame. An adapter keeps only
+    `truncated` and repeats the last frame, so the agent bootstraps through
+    timeouts. MyWayHome ends only at the vest, so it logs
+    `eval/success_rate`; the other scenarios don't. ViZDoom writes `_vizdoom/` and `_vizdoom.ini` into the run
+    directory.
+  - `craftium_pixels.yaml` (`Craftium/Room-v0`). Craftium isn't on PyPI and
+    its wheel pins `gymnasium==0.29.1`, so install it without dependencies
+    (see `requirements.txt`). x86_64 only: Roihu's GH200 nodes would need a
+    source build. Each env is a Luanti process, with a first reset of several
+    seconds and a `luanti-run-*` directory in the run directory, deleted on
+    close. `env.kwargs.sync_mode: true` keeps Luanti in step with the agent,
+    which it otherwise isn't: it runs in real time. **Not benchmark-ready, and
+    refused by default** (`make_env` raises unless
+    `env.allow_wallclock_dynamics=true`).
+    Luanti has no fixed timestep, even in sync mode: each step's movement
+    scales with the wall-clock time Luanti spent on that frame. In one test,
+    60 identical actions moved the player ~3.6 blocks without pauses and ~0.4
+    with 0.3 s pauses between steps (0.3–0.4 already with 10 ms pauses), so a
+    slower encoder or a busier node changes the dynamics. Turning the frame
+    limiter off (`fps_max=100000`) doesn't help. Room and SmallRoom end only at the block
+    (`eval/success_rate`). Their soft reset keeps the previous episode's
+    heading and moves the block to a new random spot that reset seeds don't
+    control. `reset()` returns the previous episode's last frame. The config
+    keeps 10 evaluation episodes (`env.n_episodes_test`, which overrides
+    `algo.n_episodes_test` in every RL script). A run that SLURM kills (time
+    limit: SIGTERM) leaves its `luanti-run-*` directory behind. Needs `libEGL`. Craftium
+    drops the environment its Luanti process starts with, `LD_LIBRARY_PATH`
+    included; an adapter passes it on.
 
 `env.kwargs` passes extra arguments to `gym.make`, e.g. `env.kwargs.random_goals=true` for FourRooms.
 
