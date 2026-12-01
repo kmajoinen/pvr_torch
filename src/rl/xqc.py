@@ -369,6 +369,9 @@ class RewardNormalizer:
     def state_dict(self) -> dict:
         return {"G": self.G, "mean": self.mean, "var": self.var, "count": self.count}
 
+    def load_state_dict(self, state: dict) -> None:
+        self.G, self.mean, self.var, self.count = state["G"], state["mean"], state["var"], state["count"]
+
 
 def episode_steps(env) -> int:
     """The env's episode length in env steps: the TimeLimit's, or

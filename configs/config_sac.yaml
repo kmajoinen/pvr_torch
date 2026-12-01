@@ -56,6 +56,27 @@ model_dir: null          # if set, embedding checkpoints are looked up here
 save:
   enabled: true          # best_actor.pt on new best eval + final_checkpoint.pt
 
+# Continuing runs across jobs, chunked runs (src/rl/resume.py). A run continues
+# from <run dir>/checkpoint.pt, so its hydra.run.dir must stay the same across jobs.
+resume:
+  enabled: true          # continue from <run dir>/checkpoint.pt if there is one; save on SIGUSR1/SIGTERM
+  buffer: auto           # auto: saved for feature/state buffers, replay for pixel buffers
+                         #   saved: write the buffer itself at every stop (GBs; the interrupted episode is cut)
+                         #   replay: rebuild it by replaying the logged actions (re-renders/re-encodes)
+  chunk: null            # steps (or a fraction of algo.total_timesteps) per job: save and stop
+                         #   ("paused") after that many; the same command continues the run
+  every: null            # steps (or a fraction): also checkpoint every N steps without stopping
+
+# Early discard (src/rl/resume.py): at the first evaluation at or after `at`, the
+# mean of the last `window` evaluations' `metric` against `threshold`.
+gate:
+  at: null               # steps or a fraction of algo.total_timesteps; null: no gate
+  metric: return         # return | success
+  threshold: null        # null: record the value only
+  window: 1              # evaluations averaged
+  action: record         # record: verdict to run_status.json and W&B only | stop: a failing run
+                         #   saves and stops ("discarded")
+
 timing:                  # run-time estimate (src/timing.py): eta in the logs + timing.json
   enabled: true          # costs nothing per step (clock reads at log/eval points only)
   benchmark_steps: null  # N: train N steps past the warm-up, time one evaluation, print the

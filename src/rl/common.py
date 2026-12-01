@@ -241,6 +241,22 @@ class EncoderOptim:
         self.optimizer.step()
         return gnorm
 
+    def state_dict(self) -> dict:
+        """For a resumed run (src/rl/resume.py): the optimizer, the drift
+        anchor and the aux losses' own state (EMA targets, learnable heads)."""
+        if self.optimizer is None:
+            return {}
+        return {"optimizer": self.optimizer.state_dict(), "theta0": self.theta0,
+                "aux": {t.name: t.loss.state_dict() for t in self.aux_terms}}
+
+    def load_state_dict(self, state: dict) -> None:
+        if self.optimizer is None:
+            return
+        self.optimizer.load_state_dict(state["optimizer"])
+        self.theta0 = state["theta0"]
+        for t in self.aux_terms:
+            t.loss.load_state_dict(state["aux"][t.name])
+
     def drift(self) -> float:
         with torch.no_grad():
             return float(
@@ -376,7 +392,7 @@ def embedding_tag(cfg, net) -> str:
     return tag
 
 
-def init_wandb(cfg, algo: str, enc, stack: EncoderStack):
+def init_wandb(cfg, algo: str, enc, stack: EncoderStack, run_id=None):
     """Start the wandb run (after the encoder is built: the buffer decision
     can still change there, and the run name and logged config should
     describe the run that actually happens). Returns the wandb module, or
@@ -416,6 +432,7 @@ def init_wandb(cfg, algo: str, enc, stack: EncoderStack):
         # Printed during construction, before wandb started; log them so a
         # reloaded encoder built differently is visible in the run too.
         config["encoder_build_warnings"] = net.build_warnings
+    # A resumed run (src/rl/resume.py) continues its W&B run: same id.
     wandb.init(
         project=cfg.wandb.project,
         entity=cfg.wandb.entity,
@@ -423,6 +440,7 @@ def init_wandb(cfg, algo: str, enc, stack: EncoderStack):
         mode=cfg.wandb.get("mode", "online"),
         config=config,
         save_code=True,
+        **({"id": run_id, "resume": "allow"} if run_id else {}),
     )
     print(f"wandb run: {wandb.run.url}")
     return wandb

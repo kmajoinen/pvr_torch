@@ -74,6 +74,7 @@ from src.rl.common import (
     log_eval,
 )
 from src.rl.discrete import AGENTS, epsilon_greedy
+from src.rl.resume import RunControl
 from src.sac_utils import _success_fn_for, evaluate, make_env
 from src.timing import timer_from_config
 from src.views import CollapseMonitor
@@ -91,6 +92,12 @@ def main(cfg: DictConfig) -> None:
     torch.backends.cudnn.benchmark = cfg.perf.cudnn_benchmark
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
     print(f"\nDevice: {device}")
+
+    # A run continues from its run dir's checkpoint, if there is one (src/rl/resume.py).
+    save_dir = hydra.core.hydra_config.HydraConfig.get().runtime.output_dir
+    run = RunControl(cfg, save_dir, cfg.algo.total_timesteps)
+    if run.skip:
+        return
 
     a = cfg.algo
     if a.name not in AGENTS:
@@ -123,7 +130,7 @@ def main(cfg: DictConfig) -> None:
     if obs_norm is None:
         obs_norm = emb_name is not None
     agent = AGENTS[a.name](feat_dim, n_actions, a, obs_norm).to(device)
-    wandb = init_wandb(cfg, agent.name, enc, stack)
+    wandb = init_wandb(cfg, agent.name, enc, stack, run_id=run.wandb_id)
     eo = EncoderOptim(cfg, enc, embedding_net, device)
 
     print(f"\nAgent: {a.name}, {n_actions} actions, features {feat_dim}  |  buffer stores: {stack.buffer_reason}")
@@ -131,7 +138,6 @@ def main(cfg: DictConfig) -> None:
         a.buffer_size, obs_shape, 1, device, obs_dtype=np.uint8 if pixels_in_buffer else np.float32,
         nstep=int(a.get("nstep", 1)), gamma=a.gamma, **buffer_options(a, pixels_in_buffer),
     )
-    save_dir = hydra.core.hydra_config.HydraConfig.get().runtime.output_dir
     best_eval_return = -float("inf")
 
     def features(o):
@@ -142,7 +148,15 @@ def main(cfg: DictConfig) -> None:
 
     print(f"\nTraining for {a.total_timesteps:,} steps (learning starts at {a.learning_starts:,}, "
           f"an update every {a.train_frequency} step(s))")
-    obs, _ = env.reset(seed=cfg.seed)
+    # Everything a resumed run restores; counters() below adds the plain numbers.
+    run_objects = {
+        "agent": agent, "critic_opt": agent.critic_opt, "actor_opt": getattr(agent, "actor_opt", None),
+        "alpha_opt": getattr(agent, "alpha_opt", None), "encoder_optim": eo,
+        "embedding_net": embedding_net if save_encoder else None,
+    }
+    restored = run.restore(run_objects)
+    best_eval_return = restored.get("best_eval_return", best_eval_return)
+    obs = run.start(env, rb)
     E.check_augmentations(obs)
     t0 = time.time()
     collapse = CollapseMonitor()
@@ -151,8 +165,12 @@ def main(cfg: DictConfig) -> None:
         {"script": "train_discrete", "algo": a.name, "env": cfg.env.id, "image_size": cfg.env.get("image_size"),
          "embedding": emb_name, "encoder_grads": enc.grads, "pixels_in_buffer": pixels_in_buffer,
          "batch_size": a.batch_size},
-        t_script, log_frequency=a.log_frequency)
+        t_script, start_step=run.start_step, log_frequency=a.log_frequency)
     benchmark_done = False
+    stopped = False         # the job stopped early (chunk end, signal, gate): the run isn't finished
+
+    def counters():
+        return {"best_eval_return": best_eval_return}
     metrics, enc_gnorm, aux_total, aux_values, q_gnorm = {}, float("nan"), None, {}, float("nan")
 
     def final_checkpoint():
@@ -167,10 +185,12 @@ def main(cfg: DictConfig) -> None:
     n_eval, eval_seeds = eval_episodes(cfg)
     eval_eps = float(a.get("eval_epsilon", 0.0))
     eval_gen = torch.Generator(device=device).manual_seed(cfg.seed)
+    run.track_generator("eval", eval_gen)
 
     def run_eval(step, timing_only=False):
         nonlocal best_eval_return
         greedy = lambda o: agent.act(o, step, explore=False)  # noqa: E731
+        stats = None
         with timer.exclude("eval", timing_only=timing_only):
             eval_kw = dict(encode_fn=E.encode_single if pixels_in_buffer else None,
                            success_fn=_success_fn_for(cfg.env.id), seeds=eval_seeds)
@@ -188,18 +208,31 @@ def main(cfg: DictConfig) -> None:
                     torch.save(agent.state_dict(), os.path.join(save_dir, "best_agent.pt"))
                     if save_encoder:
                         torch.save(encoder_record(cfg, embedding_net), os.path.join(save_dir, "best_encoder.pt"))
+        return stats
 
-    for step in range(1, a.total_timesteps + 1):
+    step = run.start_step
+    for step in range(run.start_step + 1, a.total_timesteps + 1):
+        # ---- stop / checkpoint (chunk end, signal, gate; resume.every) ---------------
+        if run.should_stop(step - 1) or run.save_due(step - 1):
+            stopping = run.should_stop(step - 1)
+            with timer.exclude("save"):
+                run.save(step - 1, run_objects, counters(), rb, wandb, stopping=stopping)
+            if stopping:
+                stopped = True
+                step -= 1
+                break
+
         # ---- act ------------------------------------------------------------------
         if step <= a.learning_starts:
             action = int(env.action_space.sample())
         else:
             action = int(agent.act(features(obs), step, explore=True).item())
         next_obs, reward, terminated, truncated, info = env.step(action)
+        run.record(np.int64(action), np.array([action], dtype=np.float32), reward, terminated, truncated)
         rb.add(obs, next_obs, np.array([action], dtype=np.float32), reward, terminated, truncated)
         if terminated or truncated:
             log_episode(info, step, wandb)
-            obs, _ = env.reset()
+            obs = run.reset(env)
         else:
             obs = next_obs
 
@@ -243,7 +276,7 @@ def main(cfg: DictConfig) -> None:
 
         # ---- logging --------------------------------------------------------------
         if step % a.log_frequency == 0:
-            sps = int(step / (time.time() - t0))
+            sps = int((step - run.start_step) / (time.time() - t0))   # this job's steps
             timer.mark(step)
             timing_text, timing_metrics = timer.status(step)
             timer.write(step)
@@ -261,7 +294,7 @@ def main(cfg: DictConfig) -> None:
                 wandb.log(log, step=step)
 
         if step % a.eval_frequency == 0:
-            run_eval(step)
+            run.evaluated(step, run_eval(step), wandb)
 
         if (bench_steps and step % a.log_frequency == 0 and timer.rate() is not None
                 and step - a.learning_starts >= bench_steps):
@@ -277,11 +310,15 @@ def main(cfg: DictConfig) -> None:
             benchmark_done = True
             break
 
-    if cfg.save.enabled and not benchmark_done:
+    if stopped:
+        print(f"\nStopped at step {step:,} of {a.total_timesteps:,}; the same command continues it "
+              f"(run dir {save_dir})")
+    if cfg.save.enabled and not benchmark_done and not stopped:
         with timer.exclude("save"):
             torch.save(final_checkpoint(), os.path.join(save_dir, "final_checkpoint.pt"))
         print(f"\nSaved to: {save_dir}")
-    if not benchmark_done:
+    if not benchmark_done and not stopped:
+        run.finish(step)
         print(f"Best eval return: {best_eval_return:.3f}")
     env.close()
     eval_env.close()

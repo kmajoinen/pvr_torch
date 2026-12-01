@@ -382,7 +382,10 @@ class ReplayBuffer:
         self.count -= 1
 
     def _store_compressed(self, i, obs):
-        blob = self._compress(np.ascontiguousarray(obs, dtype=self.obs_dtype).tobytes())
+        self._store_blob(i, self._compress(np.ascontiguousarray(obs, dtype=self.obs_dtype).tobytes()))
+
+    def _store_blob(self, i, blob):
+        """Writes an already compressed observation into slot i's arena space."""
         n = len(blob)
         if n > self.arena_bytes:
             raise ValueError(f"one compressed observation ({n:,} bytes) exceeds the buffer arena "
@@ -414,12 +417,14 @@ class ReplayBuffer:
         self.high_water = max(self.high_water, self._write_off)   # arena bytes ever written
         self.stored_bytes += n
 
-    def _write(self, obs, action, reward, terminated, done, is_final):
+    def _write(self, obs, action, reward, terminated, done, is_final, blob=None):
         i = self.pos
         if self.compression == "none":
             self.obs[i] = obs
             if self.count == self.capacity:
                 self.count -= 1
+        elif blob is not None:
+            self._store_blob(i, blob)
         else:
             self._store_compressed(i, obs)
         self.actions[i] = action
@@ -448,6 +453,84 @@ class ReplayBuffer:
 
     def __len__(self):
         return self.count
+
+    def end_episode_at_last_slot(self) -> None:
+        """Ends the episode at the newest slot when its successor will never
+        come (a saved-buffer resume that cut the episode, src/rl/resume.py).
+        The newest slot holds a transition whose next observation was never
+        stored -- the next add() would make the new episode's first frame
+        its successor. It becomes the previous transition's final
+        observation instead (a time-limit end: that transition still
+        bootstraps from it), so one transition is lost and nothing crosses
+        the cut."""
+        if not self.count:
+            return
+        last = (self.pos - 1) % self.capacity
+        if self.done[last]:
+            return                                   # already ends an episode
+        self.is_final[last], self.done[last], self.terminated[last] = True, True, False
+        self.actions[last], self.rewards[last] = 0.0, 0.0
+        if self.count > 1:
+            self.done[(last - 1) % self.capacity] = True
+
+    # ---- saving and loading (resume.buffer=saved, src/rl/resume.py) ---------------
+
+    _META = ("actions", "rewards", "terminated", "done", "is_final")
+
+    def save(self, path: str, chunk: int = 4096) -> None:
+        """Writes the valid slots, oldest first, into the folder `path`:
+        meta.npz (actions, rewards, flags, settings) and the observations --
+        obs.npy (uncompressed) or blobs.bin + lengths (compressed, kept
+        compressed). Written in chunks, so no full copy is ever held in
+        memory. load() puts them back as the same slot sequence (the ring
+        offset differs, which sampling doesn't see)."""
+        self._wait_reads()
+        os.makedirs(path, exist_ok=True)
+        order = (self.oldest + np.arange(self.count)) % self.capacity
+        meta = {k: getattr(self, k)[order] for k in self._META}
+        meta.update(capacity=self.capacity, compression=self.compression,
+                    obs_shape=np.array(self.obs_shape), obs_dtype=self.obs_dtype.str)
+        if self.compression == "none":
+            out = np.lib.format.open_memmap(os.path.join(path, "obs.npy"), mode="w+",
+                                            dtype=self.obs_dtype, shape=(self.count, *self.obs_shape))
+            for s in range(0, self.count, chunk):
+                out[s:s + chunk] = self.obs[order[s:s + chunk]]
+            out.flush()
+            del out
+        else:
+            meta["lengths"] = self._len[order]
+            with open(os.path.join(path, "blobs.bin"), "wb") as f:
+                for i in order:
+                    f.write(self._arena[self._off[i]:self._off[i] + self._len[i]].tobytes())
+        np.savez(os.path.join(path, "meta.npz"), **meta)
+
+    def load(self, path: str, chunk: int = 4096) -> None:
+        """Fills this (empty) buffer from save()'s folder."""
+        if self.count:
+            raise ValueError("ReplayBuffer.load: the buffer isn't empty")
+        meta = np.load(os.path.join(path, "meta.npz"))
+        if (int(meta["capacity"]) != self.capacity or str(meta["compression"]) != self.compression
+                or tuple(meta["obs_shape"]) != self.obs_shape or str(meta["obs_dtype"]) != self.obs_dtype.str):
+            raise ValueError(
+                f"saved buffer in {path} doesn't match this run's buffer (capacity, compression, observation "
+                f"shape or dtype): saved {int(meta['capacity'])}, {meta['compression']}, "
+                f"{tuple(meta['obs_shape'])}, {meta['obs_dtype']}; this run {self.capacity}, {self.compression}, "
+                f"{self.obs_shape}, {self.obs_dtype.str}")
+        n = len(meta["rewards"])
+        if self.compression == "none":
+            obs = np.load(os.path.join(path, "obs.npy"), mmap_mode="r")
+            for s in range(0, n, chunk):
+                e = min(s + chunk, n)
+                self.obs[s:e] = obs[s:e]
+            for k in self._META:
+                getattr(self, k)[:n] = meta[k]
+            self.pos, self.count = n % self.capacity, n
+        else:
+            lengths = meta["lengths"]
+            with open(os.path.join(path, "blobs.bin"), "rb") as f:
+                for j in range(n):
+                    self._write(None, meta["actions"][j], meta["rewards"][j], meta["terminated"][j],
+                                meta["done"][j], meta["is_final"][j], blob=f.read(int(lengths[j])))
 
     def _returns(self, idx):
         """n-step reward sums, discounts and next indices for start slots idx."""
