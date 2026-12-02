@@ -89,7 +89,39 @@ def _import_miniworld() -> None:
             not os.environ.get("DISPLAY") or os.environ.get("PYOPENGL_PLATFORM") == "egl"):
         import pyglet
         pyglet.options["headless"] = True
+        if "PYGLET_HEADLESS_DEVICE" not in os.environ:
+            pyglet.options["headless_device"] = _usable_egl_device()
     import miniworld  # noqa: F401  (registers "MiniWorld-*-v0" ids)
+
+
+def _usable_egl_device() -> int:
+    """pyglet's headless mode renders on EGL device 0 (pyglet.options
+    ["headless_device"]) and fails if that device can't be used ("No standard
+    config is available"). On a multi-GPU node, SLURM gives the job one GPU,
+    and EGL device 0 may be another GPU that the job can't open. Return the
+    index of the first device that initializes and offers an OpenGL pbuffer
+    config, in pyglet's own device order. MuJoCo picks its device the same
+    way (mujoco/egl). Returns 0 if none does, which leaves pyglet's own error.
+    PYGLET_HEADLESS_DEVICE overrides the search."""
+    from ctypes import byref
+    from pyglet.libs.egl import egl, eglext
+    n = egl.EGLint()
+    if not eglext.eglQueryDevicesEXT(0, None, byref(n)) or n.value == 0:
+        return 0
+    devices = (eglext.EGLDeviceEXT * n.value)()
+    eglext.eglQueryDevicesEXT(n.value, devices, byref(n))
+    attribs = (egl.EGLint * 5)(egl.EGL_SURFACE_TYPE, egl.EGL_PBUFFER_BIT,
+                               egl.EGL_RENDERABLE_TYPE, egl.EGL_OPENGL_BIT, egl.EGL_NONE)
+    for i in range(n.value):
+        display = eglext.eglGetPlatformDisplayEXT(eglext.EGL_PLATFORM_DEVICE_EXT, devices[i], None)
+        if not display or not egl.eglInitialize(display, None, None):
+            continue
+        configs = egl.EGLint()
+        ok = egl.eglChooseConfig(display, attribs, None, 0, byref(configs)) and configs.value > 0
+        egl.eglTerminate(display)
+        if ok:
+            return i
+    return 0
 
 
 class _GoalSuccess(gym.Wrapper):
@@ -142,6 +174,81 @@ class _VizDoomAdapter(gym.Wrapper):
         if self.env.unwrapped.state is not None:
             self._last = obs["screen"]
         return self._last, reward, terminated and not truncated, truncated, info
+
+
+class _MiniWorldState(gym.Wrapper):
+    """MiniWorld from state (builder: state): the agent's position and heading
+    and the goal box's position, (x, z, cos dir, sin dir, box x, box z),
+    positions scaled to [-1, 1] by the world's bounds. MiniWorld has no
+    momentum, so that is the whole state where the layout is fixed per task
+    (FourRooms, Hallway, OneRoom, TMaze, YMaze, ThreeRooms, WallGap). The Maze
+    tasks draw a new maze each episode, which this leaves out. Other entities
+    (ThreeRooms' decorations, WallGap's) never move and aren't included."""
+
+    def __init__(self, env):
+        super().__init__(env)
+        if not hasattr(env.unwrapped, "box"):
+            raise ValueError(f"{env.spec.id if env.spec else env}: no goal box, so no state observation")
+        self.observation_space = gym.spaces.Box(-1.0, 1.0, (6,), np.float32)
+
+    def _state(self):
+        u = self.env.unwrapped
+        cx, cz = (u.min_x + u.max_x) / 2, (u.min_z + u.max_z) / 2
+        hx, hz = (u.max_x - u.min_x) / 2, (u.max_z - u.min_z) / 2
+        a, b = u.agent.pos, u.box.pos
+        return np.array([(a[0] - cx) / hx, (a[2] - cz) / hz, np.cos(u.agent.dir), np.sin(u.agent.dir),
+                         (b[0] - cx) / hx, (b[2] - cz) / hz], np.float32)
+
+    def reset(self, **kwargs):
+        _, info = self.env.reset(**kwargs)
+        return self._state(), info
+
+    def step(self, action):
+        _, reward, terminated, truncated, info = self.env.step(action)
+        return self._state(), reward, terminated, truncated, info
+
+
+class _VizDoomState(gym.Wrapper):
+    """ViZDoom MyWayHome from state (builder: state): the player's position,
+    heading and velocity, (x, y, cos angle, sin angle, vx, vy), read from the
+    game whether or not the scenario lists them as observations. The vest
+    never moves and there is nothing else in the maze, so this is the whole
+    state. Positions are centred on the map and scaled to about [-1, 1] (it
+    spans x 160-1120, y -704-128), velocities divided by 8 (at most ~7.5 per
+    tic). Once an episode has ended there is no game state: the last one
+    stands in, as _VizDoomAdapter's last frame does. Other scenarios have
+    enemies or items that move or disappear, which this would leave out:
+    refused."""
+
+    CENTRE, HALF, SPEED = (640.0, -288.0), (480.0, 416.0), 8.0
+
+    def __init__(self, env):
+        super().__init__(env)
+        if not env.spec.id.startswith("VizdoomMyWayHome"):
+            raise ValueError(f"{env.spec.id}: state observations are MyWayHome's only (its vest is fixed and "
+                             "nothing else moves); other scenarios have enemies or items this would leave out")
+        from vizdoom import GameVariable as G
+        self._vars = (G.POSITION_X, G.POSITION_Y, G.ANGLE, G.VELOCITY_X, G.VELOCITY_Y)
+        self.observation_space = gym.spaces.Box(-np.inf, np.inf, (6,), np.float32)
+        self._last = None
+
+    def _state(self):
+        u = self.env.unwrapped
+        if u.state is None:                                          # the episode has ended
+            return self._last
+        x, y, angle, vx, vy = (u.game.get_game_variable(v) for v in self._vars)
+        rad = np.deg2rad(angle)
+        self._last = np.array([(x - self.CENTRE[0]) / self.HALF[0], (y - self.CENTRE[1]) / self.HALF[1],
+                               np.cos(rad), np.sin(rad), vx / self.SPEED, vy / self.SPEED], np.float32)
+        return self._last
+
+    def reset(self, **kwargs):
+        _, info = self.env.reset(**kwargs)
+        return self._state(), info
+
+    def step(self, action):
+        _, reward, terminated, truncated, info = self.env.step(action)
+        return self._state(), reward, terminated, truncated, info
 
 
 class _CraftiumAdapter(gym.Wrapper):
@@ -358,7 +465,14 @@ def _make_state(env_id: str, image_size: int, action_repeat: int = 1, wrappers=(
     # (separate proprioceptive components) natively -- ReplayBuffer needs a
     # flat obs_shape, and a Dict space has no .shape at all. Box-observation
     # envs (e.g. Pendulum-v1) pass through this wrapper as a no-op.
-    return gym.wrappers.FlattenObservation(_repeat(_wrap(_make(env_id, **env_kwargs), wrappers), action_repeat))
+    env = _make(env_id, **env_kwargs)
+    if env_id.startswith("MiniWorld"):                    # frames natively: state read from the simulator
+        env = _MiniWorldState(env)
+    elif env_id.startswith("Vizdoom"):
+        env = _VizDoomState(env)
+    elif env_id.startswith("Craftium"):
+        raise ValueError("Craftium has no state observations (frames only): use craftium_pixels.yaml")
+    return gym.wrappers.FlattenObservation(_repeat(_wrap(env, wrappers), action_repeat))
 
 
 ENV_BUILDERS = {
