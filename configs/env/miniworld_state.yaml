@@ -1,0 +1,11 @@
+# MiniWorld FourRooms (see miniworld_pixels.yaml) from state: the agent's
+# position and heading and the red box's position, (x, z, cos, sin, box x,
+# box z), positions scaled to [-1, 1] by the world's bounds
+# (src/sac_utils.py _MiniWorldState). The whole state for tasks with a fixed
+# layout; the Maze tasks draw a new maze each episode, which it leaves out.
+# MiniWorld still renders a frame each step (at its default 80x60, unused):
+# it needs the same libGLU/libEGL and PYOPENGL_PLATFORM=egl as the pixel env.
+# Other tasks: env.id=... env.name=..., as for the pixel config.
+name: miniworld_fourrooms_state
+builder: state
+id: MiniWorld-FourRooms-v0

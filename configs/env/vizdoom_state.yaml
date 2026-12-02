@@ -1,0 +1,10 @@
+# ViZDoom MyWayHome (see vizdoom_pixels.yaml) from state: the player's
+# position, heading and velocity, (x, y, cos, sin, vx, vy), scaled to about
+# [-1, 1] (src/sac_utils.py _VizDoomState). The vest is fixed and nothing else
+# moves, so that is the whole state. MyWayHome only: other scenarios have
+# enemies or items it would leave out, and are refused.
+name: vizdoom_my_way_home_state
+builder: state
+id: VizdoomMyWayHome-v1
+kwargs:
+  frame_skip: 4
