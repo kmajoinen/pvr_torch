@@ -23,6 +23,8 @@
 # applies one step later). n_episodes_test (overrides algo.n_episodes_test,
 # 50) caps the evaluation cost: up to 1000 steps per episode, twice with
 # eval_epsilon.
+# Luanti leaks about a frame per step (+0.15 GB per 1000 steps at 224 px):
+# past 3 GB, a reset restarts it (src/sac_utils.py _CraftiumAdapter).
 # A run killed by SLURM (time limit: SIGTERM) leaves its luanti-run-*
 # directory behind. Needs libEGL (apt libegl1); install: requirements.txt.
 name: craftium_room

@@ -252,7 +252,7 @@ class _VizDoomState(gym.Wrapper):
 
 
 class _CraftiumAdapter(gym.Wrapper):
-    """Two fixes for Craftium (0.0.1), which runs Luanti as a subprocess:
+    """Three fixes for Craftium (0.0.1), which runs Luanti as a subprocess:
       - headless, it starts that process with env={"SDL_VIDEODRIVER":
         "offscreen"}: the whole environment replaced, so LD_LIBRARY_PATH (a
         cluster module's libraries, a local libEGL) is gone and Luanti can't
@@ -261,15 +261,46 @@ class _CraftiumAdapter(gym.Wrapper):
         process's environment on, plus that variable.
       - the subprocess runs in its own session, so it outlives a crash of
         this process: close the env at exit (which also deletes its run
-        directory, luanti-run-* in the working directory)."""
+        directory, luanti-run-* in the working directory).
+      - Luanti leaks about one frame per step (measured 2026-12-03: +0.15 GB
+        per 1000 steps at 224 px, steadily; less at 64 px). A 500k-step run
+        with its evaluations would need over 100 GB (an OOM kill on the
+        cluster at 64 GB). At a reset, once Luanti holds more than
+        MAX_LUANTI_GB, stop it: Craftium then starts a fresh one (a few
+        seconds), seeded by that reset's seed. Envs with soft resets (Room,
+        SmallRoom) then start from the initial heading instead of carrying
+        the last episode's over."""
+
+    MAX_LUANTI_GB = 3.0
 
     def __init__(self, env):
         super().__init__(env)
         mt = env.unwrapped.mt
         if mt.proc_env is not None:
             mt.proc_env = {**os.environ, **mt.proc_env}
+        self.restarts = 0
         import atexit
         atexit.register(self.close)
+
+    def _luanti_gb(self) -> float:
+        proc = self.env.unwrapped.mt.proc
+        if proc is None or proc.poll() is not None:
+            return 0.0
+        try:
+            import psutil
+            return psutil.Process(proc.pid).memory_info().rss / 2**30
+        except Exception:                                        # no psutil, or the process just exited
+            return 0.0
+
+    def reset(self, **kwargs):
+        u = self.env.unwrapped
+        if u.mt_chann.is_open() and self._luanti_gb() > self.MAX_LUANTI_GB:
+            u.mt_chann.send_kill()                               # as CraftiumEnv.reset does for a hard reset
+            u.mt_chann.close_conn()                              # closed channel: the reset starts a new Luanti
+            u.mt.close_pipes()
+            u.mt.wait_close()
+            self.restarts += 1
+        return self.env.reset(**kwargs)
 
 
 class _MetaWorldAdapter(gym.Wrapper):

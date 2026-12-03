@@ -35,13 +35,16 @@ RUNS=(
 NAMES=(miniworld_r3m50_ours miniworld_state vizdoom_r3m50_ours vizdoom_state craftium_r3m50_ours shadow_r3m50_ours shadow_state)
 I=$SLURM_ARRAY_TASK_ID
 SEED=${SEED:-1}
+STEPS=${STEPS:-500000}
+NAME=${NAMES[$I]}_s${SEED}
+[ "$STEPS" != 500000 ] && NAME=${NAME}_$((STEPS / 1000))k
 
 if [ -n "$SMOKE" ]; then
   EXTRA="algo.total_timesteps=3000 algo.learning_starts=1000 algo.eval_frequency=2000 algo.n_episodes_test=2 ++env.n_episodes_test=2 wandb.enabled=false"
-  DIR="outputs/new_envs_smoke/${NAMES[$I]}_s${SEED}_${SLURM_ARRAY_JOB_ID}"
+  DIR="outputs/new_envs_smoke/${NAME}_${SLURM_ARRAY_JOB_ID}"
 else
-  EXTRA="wandb.enabled=true wandb.project=pvr-new-envs wandb.run_name=${NAMES[$I]}_s${SEED}"
-  DIR="outputs/new_envs/${NAMES[$I]}_s${SEED}"
+  EXTRA="wandb.enabled=true wandb.project=pvr-new-envs wandb.run_name=${NAME} algo.total_timesteps=$STEPS"
+  DIR="outputs/new_envs/${NAME}"
 fi
 
 srun python3 ${SCRIPTS[$I]} \
