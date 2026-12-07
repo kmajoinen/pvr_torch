@@ -7,7 +7,7 @@
 #SBATCH --cpus-per-task=6
 #SBATCH --error=./outs/bench_shadow_%A/%a/e.err
 #SBATCH --output=./outs/bench_shadow_%A/%a/o.out
-#SBATCH --array=1,7
+#SBATCH --array=0-7
 
 [ -f pretrain.py ] || { echo "submit from the repo root"; exit 1; }
 
