@@ -1,9 +1,9 @@
 #!/bin/bash
 #SBATCH --job-name=bench_mw
-#SBATCH --mem=96G
+#SBATCH --mem=72G
 #SBATCH --gpus=1
 #SBATCH --partition=gpu-h200-71g-ia-ellis,gpu-h200-141g-ellis,gpu-h100-80g,gpu-a100-80g
-#SBATCH --time=72:00:00
+#SBATCH --time=24:00:00
 #SBATCH --cpus-per-task=6
 #SBATCH --error=./outs/bench_mw_%A/%a/e.err
 #SBATCH --output=./outs/bench_mw_%A/%a/o.out
@@ -29,12 +29,14 @@ MODELS=(
   "embedding=r3m_resnet50"
   "embedding=voltron_r_mvp"
   "embedding=voltron_r_r3m_rn50"
+  "embedding=none"
 )
-NAMES=(vip50_ours r3m50_ours mvp_ours vip50 r3m50 r_mvp r_r3m50)
+NAMES=(vip50_ours r3m50_ours mvp_ours vip50 r3m50 r_mvp r_r3m50 state)
 
 M=$SLURM_ARRAY_TASK_ID
+if [ "$M" -eq 7 ]; then ENV=metaworld_state; EXTRA=""; else ENV=metaworld_pixels; EXTRA="++embedding.frame_stack=3"; fi
 
-SEEDS=(${SEEDS:-${SEED:-1 2 3}})
+SEEDS=(${SEEDS:-${SEED:-2 3}})
 CPUS=($(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0)))'))
 C=$(( ${#CPUS[@]} / ${#SEEDS[@]} ))
 LOGS=outs/bench_mw_${SLURM_ARRAY_JOB_ID}/${SLURM_ARRAY_TASK_ID}
@@ -45,9 +47,9 @@ for i in "${!SEEDS[@]}"; do
     SEED=${SEEDS[$i]}
     OMP_NUM_THREADS=$C taskset -c "$(IFS=,; echo "${CPUS[*]:i*C:C}")" \
     python3 train_xqc.py \
-        env=metaworld_pixels \
+        env=$ENV \
         ${MODELS[$M]} \
-        ++embedding.frame_stack=3 \
+        $EXTRA \
         algo.total_timesteps=1000000 \
         algo.buffer_size=1000000 \
         save.enabled=false \
