@@ -303,3 +303,67 @@ def test_disk_space_hint_for_an_uncapped_compressed_arena(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="buffer_max_gb=4"):
         _ReplayBuffer(50_000, (224, 224, 3), 1, "cpu", obs_dtype=np.uint8, compression="zlib",   # 7.5 GB arena
                       storage="disk", storage_dir=str(tmp_path))
+
+
+def _ids_by_obs(rb, n=4000):
+    """{obs value: (episode id, step)} over many samples (obs = 100 e + t)."""
+    np.random.seed(0)
+    obs, _, _, _, _, ids = rb.sample(n, with_ids=True)
+    return {int(o): tuple(map(int, i)) for o, i in zip(obs.numpy()[:, 0], ids.numpy())}
+
+
+def _check_ids(seen):
+    episodes = {}
+    for o, (ep, t) in seen.items():
+        e, step = divmod(o, 100)
+        assert t == step                                  # the step within its episode
+        episodes.setdefault(e, set()).add(ep)
+    assert all(len(v) == 1 for v in episodes.values())    # one id per episode ...
+    assert len({next(iter(v)) for v in episodes.values()}) == len(episodes)   # ... and distinct
+
+
+def test_sample_ids_follow_episodes_ends_and_wraparound():
+    rb = ReplayBuffer(40, (1,), 1, "cpu")
+    _fill(rb, [(7, "terminated"), (9, "truncated"), (12, "terminated"), (8, "truncated"), (10, None)])
+    assert len(rb) == 40                                    # wrapped: the oldest slots dropped
+    seen = _ids_by_obs(rb)
+    _check_ids(seen)
+    assert len(rb.sample(8)) == 5 and len(rb.sample(8, with_ids=True)) == 6
+
+
+@pytest.mark.parametrize("keep_ids", [True, False])
+def test_sample_ids_survive_save_and_load(tmp_path, keep_ids):
+    rb = ReplayBuffer(60, (1,), 1, "cpu")
+    _fill(rb, [(7, "terminated"), (9, "truncated"), (6, None)])
+    rb.save(str(tmp_path / "saved"))
+    if not keep_ids:                                         # a buffer saved before ids existed
+        meta = dict(np.load(tmp_path / "saved" / "meta.npz"))
+        del meta["ep_id"], meta["ep_t"]
+        np.savez(tmp_path / "saved" / "meta.npz", **meta)
+    loaded = ReplayBuffer(60, (1,), 1, "cpu")
+    loaded.load(str(tmp_path / "saved"))
+    before = _ids_by_obs(rb)
+    after = _ids_by_obs(loaded)
+    if keep_ids:
+        assert after == before
+    else:
+        _check_ids(after)
+    # Adding continues the running episode, then starts new ones.
+    for t in range(6, 9):
+        loaded.add(np.array([200 + t], dtype=np.float32), np.array([200 + t + 1], dtype=np.float32),
+                   np.zeros(1), 1.0, terminated=t == 8)
+    loaded.add(np.array([300], dtype=np.float32), np.array([301], dtype=np.float32), np.zeros(1), 1.0,
+               terminated=True)
+    seen = _ids_by_obs(loaded)
+    _check_ids(seen)
+
+
+def test_a_cut_episode_ends_its_ids():
+    rb = ReplayBuffer(60, (1,), 1, "cpu")
+    _fill(rb, [(5, None)])
+    rb.end_episode_at_last_slot()
+    _fill_from = 1
+    for t in range(4):
+        rb.add(np.array([100 * _fill_from + t], dtype=np.float32), np.array([100 * _fill_from + t + 1],
+               dtype=np.float32), np.zeros(1), 1.0, terminated=t == 3)
+    _check_ids(_ids_by_obs(rb))

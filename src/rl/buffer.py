@@ -286,6 +286,12 @@ class ReplayBuffer:
         self.terminated = np.zeros(capacity, dtype=bool)
         self.done = np.zeros(capacity, dtype=bool)      # episode ended after this transition
         self.is_final = np.zeros(capacity, dtype=bool)  # slot holds only a final observation
+        # Each slot's episode (a counter over the buffer's episodes) and step
+        # in it, for sample(with_ids=True): aux losses that leave a sample's
+        # temporal neighbours out of its negatives (moco/poe_moco neg_window).
+        self.ep_id = np.full(capacity, -1, dtype=np.int64)
+        self.ep_t = np.zeros(capacity, dtype=np.int64)
+        self._ep, self._t = 0, 0           # the episode and step the next slot gets
         self.pos, self.count = 0, 0        # next slot to write; valid slots (ending at pos)
 
     def _check_fits(self, capacity: int, max_gb: Optional[float]):
@@ -432,6 +438,11 @@ class ReplayBuffer:
         self.terminated[i] = terminated
         self.done[i] = done
         self.is_final[i] = is_final
+        self.ep_id[i], self.ep_t[i] = self._ep, self._t
+        if is_final:
+            self._ep, self._t = self._ep + 1, 0
+        else:
+            self._t += 1
         self.pos = (self.pos + 1) % self.capacity
         self.count += 1
 
@@ -472,10 +483,12 @@ class ReplayBuffer:
         self.actions[last], self.rewards[last] = 0.0, 0.0
         if self.count > 1:
             self.done[(last - 1) % self.capacity] = True
+        self._ep, self._t = self._ep + 1, 0
 
     # ---- saving and loading (resume.buffer=saved, src/rl/resume.py) ---------------
 
     _META = ("actions", "rewards", "terminated", "done", "is_final")
+    _IDS = ("ep_id", "ep_t")     # optional in a saved buffer: rebuilt from is_final if absent
 
     def save(self, path: str, chunk: int = 4096) -> None:
         """Writes the valid slots, oldest first, into the folder `path`:
@@ -487,7 +500,7 @@ class ReplayBuffer:
         self._wait_reads()
         os.makedirs(path, exist_ok=True)
         order = (self.oldest + np.arange(self.count)) % self.capacity
-        meta = {k: getattr(self, k)[order] for k in self._META}
+        meta = {k: getattr(self, k)[order] for k in self._META + self._IDS}
         meta.update(capacity=self.capacity, compression=self.compression,
                     obs_shape=np.array(self.obs_shape), obs_dtype=self.obs_dtype.str)
         if self.compression == "none":
@@ -531,6 +544,25 @@ class ReplayBuffer:
                 for j in range(n):
                     self._write(None, meta["actions"][j], meta["rewards"][j], meta["terminated"][j],
                                 meta["done"][j], meta["is_final"][j], blob=f.read(int(lengths[j])))
+        self._load_ids(meta, n)
+
+    def _load_ids(self, meta, n: int) -> None:
+        """Slots 0..n-1 were just loaded, oldest first: their episode ids
+        and steps from the file, or rebuilt from is_final (each episode ends
+        at its final-observation slot), and the counters to continue from."""
+        if not n:
+            return
+        if all(k in meta for k in self._IDS):
+            ep_id, ep_t = np.asarray(meta["ep_id"]), np.asarray(meta["ep_t"])
+        else:
+            final = np.asarray(meta["is_final"], dtype=bool)
+            ep_id = np.concatenate([[0], np.cumsum(final[:-1])]).astype(np.int64)
+            starts = np.flatnonzero(np.concatenate([[True], final[:-1]]))
+            ep_t = np.arange(n) - starts[ep_id - ep_id[0]]
+        self.ep_id[:n], self.ep_t[:n] = ep_id, ep_t
+        last = n - 1
+        self._ep, self._t = ((int(ep_id[last]) + 1, 0) if self.is_final[last]
+                             else (int(ep_id[last]), int(ep_t[last]) + 1))
 
     def _returns(self, idx):
         """n-step reward sums, discounts and next indices for start slots idx."""
@@ -573,14 +605,21 @@ class ReplayBuffer:
     def _to(self, x):
         return torch.as_tensor(x, device=self.device)
 
-    def sample(self, batch_size: int):
+    def _ids(self, idx):
+        return np.stack([self.ep_id[idx], self.ep_t[idx]], axis=1)
+
+    def sample(self, batch_size: int, with_ids: bool = False):
+        """(obs, next_obs, actions, rewards, discounts), and with_ids the
+        samples' (episode, step) ids as a (B, 2) int64 tensor after them."""
         t0 = time.perf_counter()
         try:
             if self.compression != "none" or self.storage == "disk":
-                return self._sample_prefetched(batch_size)
+                out = self._sample_prefetched(batch_size)
+                return out if with_ids else out[:5]
             idx, next_idx, rewards, discounts = self._indices(batch_size)
-            return (self._to(self.obs[idx]), self._to(self.obs[next_idx]), self._to(self.actions[idx]),
-                    self._to(rewards), self._to(discounts))
+            out = (self._to(self.obs[idx]), self._to(self.obs[next_idx]), self._to(self.actions[idx]),
+                   self._to(rewards), self._to(discounts))
+            return out + (self._to(self._ids(idx)),) if with_ids else out
         finally:
             self._t_sample += time.perf_counter() - t0
             self._n_sample += 1
@@ -625,14 +664,14 @@ class ReplayBuffer:
         out = np.empty((len(slots), *self.obs_shape), dtype=self.obs_dtype)
         chunk = 16
         futures = [self._pool.submit(fn, out, work[s:s + chunk], s) for s in range(0, len(work), chunk)]
-        return batch_size, out, futures, self.actions[idx].copy(), rewards, discounts
+        return batch_size, out, futures, self.actions[idx].copy(), rewards, discounts, self._ids(idx)
 
     def _sample_prefetched(self, batch_size: int):
         if self._pending is None or self._pending[0] != batch_size:
             self._pending = self._prepare(batch_size)
-        n, out, futures, actions, rewards, discounts = self._pending
+        n, out, futures, actions, rewards, discounts, ids = self._pending
         self._pending = self._prepare(batch_size)        # decodes while the caller trains
         for f in futures:
             f.result()
         return (self._to(out[:n]), self._to(out[n:]), self._to(actions),
-                self._to(rewards), self._to(discounts))
+                self._to(rewards), self._to(discounts), self._to(ids))

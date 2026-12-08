@@ -209,12 +209,15 @@ def collect(cfg, net, device):
 
 @hydra.main(config_path="configs", config_name="config_probe", version_base=None)
 def main(cfg: DictConfig) -> None:
-    from src.embeddings import EmbeddingNet
+    from src.two_stream import build_embedding_net
     torch.manual_seed(cfg.seed)
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
-    net = EmbeddingNet(cfg.embedding.name, pretrained=bool(cfg.embedding.get("pretrained", True)),
-                       disable_cuda=device.type == "cpu", model_dir=cfg.model_dir,
-                       input_size=int(cfg.env.get("image_size", 224)), **embedding_kwargs(cfg))
+    # embedding.two_stream (with embedding.second_checkpoint): the two
+    # streams' features side by side.
+    net = build_embedding_net(cfg, "none", embedding_name=cfg.embedding.name,
+                              pretrained=bool(cfg.embedding.get("pretrained", True)),
+                              disable_cuda=device.type == "cpu", model_dir=cfg.model_dir,
+                              input_size=int(cfg.env.get("image_size", 224)), **embedding_kwargs(cfg))
     net.eval()
     feats, states, episodes = collect(cfg, net, device)
     res = fit_probe(feats, states, episodes, float(cfg.probe.test_fraction))

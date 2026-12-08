@@ -275,6 +275,26 @@ def resume_changes(old_config, cfg, sch: dict, images: bool) -> dict:
     return changed if keeps_position else {}
 
 
+def objective_changes(old_config, cfg) -> dict:
+    """Objective settings that differ from a checkpoint's config, as
+    {'<name>.<key>': (checkpoint, now)}: a resumed run whose objectives
+    changed (an r3m weak_checkpoint pointing elsewhere, a new weight) is no
+    longer the run it started as."""
+    if not old_config:
+        return {}
+    old = {s.get("name"): s for s in old_config.get("objectives") or []}
+    changed = {}
+    for spec in OmegaConf.to_container(cfg.objectives, resolve=True) or []:
+        prev = old.get(spec.get("name"))
+        if prev is None:
+            changed[spec.get("name")] = (None, "added")
+            continue
+        for k in sorted(set(prev) | set(spec)):
+            if prev.get(k) != spec.get(k):
+                changed[f"{spec['name']}.{k}"] = (prev.get(k), spec.get(k))
+    return changed
+
+
 def epochs_to_steps(epochs: float, steps_per_epoch: int, updates_per_batch: int) -> int:
     """A frequency in epochs as steps: the nearest whole number of batches, so
     it falls between batches however fractional the epoch count."""
@@ -521,6 +541,10 @@ def main(cfg: DictConfig) -> None:
         if changed:
             print(f"WARNING: {changed} (checkpoint, now) differ: the run won't continue at the item "
                   "it stopped at")
+        changed = objective_changes(ckpt.get("config"), cfg)
+        if changed:
+            print(f"WARNING: objective settings {changed} (checkpoint, now) differ: the run continues "
+                  "with the new ones (an r3m weak_checkpoint is reloaded from the new path)")
 
     # Data after resuming. A checkpoint lies on a batch boundary (validation
     # runs only there), so step // K batches have been drawn. Random clip
@@ -680,7 +704,8 @@ def main(cfg: DictConfig) -> None:
         with autocast:
             feats = encoder.encode_preprocessed(x)
         return objective_terms(terms, AuxBatch(encoder=encoder, clip_feats=feats.float().reshape(b, t, -1),
-                                               text=texts))
+                                               clip_frames=x.reshape(b, t, *x.shape[1:]), text=texts,
+                                               autocast=lambda: autocast))
 
     def run_objectives(raw, augment):
         return objectives_on(augmented(stage(raw), augment))

@@ -39,6 +39,7 @@ Contract:
         needs_features  = True   # batch.obs / batch.feats      (clean view)
         needs_augmented = True   # batch.obs_aug / batch.feats_aug
         needs_clips     = True   # batch.clip_feats: several frames per video
+                                 # (and batch.clip_frames, the frames themselves)
         needs_text      = True   # batch.text: one description per video
         needs_views     = 2      # batch.views: this many augmented views per image
         needs_labels    = True   # batch.labels: one class per image
@@ -81,6 +82,8 @@ Contract:
 """
 
 import inspect
+import math
+import os
 from dataclasses import dataclass
 from contextlib import nullcontext
 from typing import Callable, ContextManager, Dict, List, Optional, Sequence, Tuple, Type
@@ -106,7 +109,12 @@ class AuxBatch:
     # Clip objectives (pretrain.py): (B, T, D) encoder outputs for the T
     # frames the objective's clip_sampler() picked from each of B videos, in
     # the order it returned them, with gradient; and each video's text.
+    # clip_frames: the frames those came from, (B, T, C, H, W) as the
+    # encoder got them (preprocessed and augmented, before mean/std
+    # normalisation), for objectives that run another encoder on the same
+    # input (r3m's weak_checkpoint).
     clip_feats: Optional[torch.Tensor] = None
+    clip_frames: Optional[torch.Tensor] = None
     text: Optional[Sequence[str]] = None
     # Image objectives: needs_views views of each of B images, each float
     # (B, C, H, W) at the encoder's input size, before mean/std normalisation
@@ -117,6 +125,10 @@ class AuxBatch:
     # labels: class labels (B,), pretrain.py only.
     views: Optional[List[torch.Tensor]] = None
     labels: Optional[torch.Tensor] = None
+    # RL replay batches: each sample's (episode id, step in the episode),
+    # (B, 2) int64, filled when a built loss has needs_sample_ids (an
+    # instance attribute: it can depend on the loss's params).
+    sample_ids: Optional[torch.Tensor] = None
     # The caller's mixed-precision context for encoder passes (a callable
     # returning a context manager), so a loss that runs an encoder copy
     # (ema_consistency's target) matches the precision of batch.feats.
@@ -164,6 +176,13 @@ class AuxLoss(nn.Module):
         """Validate config param values without building the loss. Runs at
         startup, before the encoder loads. Raise ValueError on a bad value."""
 
+    def param_groups(self) -> Optional[List[List[nn.Parameter]]]:
+        """RL/BC encoder optimizer: None puts this loss's trainable
+        parameters in the one group all aux losses share (clipped together);
+        a list of parameter lists gives each its own group, clipped on its
+        own (poe_moco: its strong and weak heads)."""
+        return None
+
     def clip_sampler(self, train: bool = True) -> FrameSampler:
         """Clip objectives: the frames to read per video. `train=False` is
         for evaluation batches (no randomness the objective wants only while
@@ -202,6 +221,15 @@ def _backbone(encoder: nn.Module) -> nn.Module:
     return getattr(encoder, "embedding", encoder)
 
 
+def backbone_parameters(encoder: nn.Module) -> List[Tuple[str, nn.Parameter]]:
+    """(name, parameter) of the backbone: _backbone's, or a two-stream
+    encoder's trainable stream (shared trunk and trainable copies, without
+    the frozen and momentum copies). What l2sp anchors and the RL scripts'
+    drift metric measures."""
+    own = getattr(encoder, "backbone_parameters", None)
+    return list(own()) if own is not None else list(_backbone(encoder).named_parameters())
+
+
 @register_aux_loss("l2sp")
 class L2SP(AuxLoss):
     """||theta - theta_0||^2 over the backbone's parameters (Xuhong et al.,
@@ -212,12 +240,12 @@ class L2SP(AuxLoss):
 
     def __init__(self, encoder: nn.Module):
         super().__init__(encoder)
-        self._anchor = {n: p.detach().clone() for n, p in _backbone(encoder).named_parameters()}
+        self._anchor = {n: p.detach().clone() for n, p in backbone_parameters(encoder)}
 
     def forward(self, batch: AuxBatch) -> torch.Tensor:
         return sum(
             ((p - self._anchor[n]) ** 2).sum()
-            for n, p in _backbone(batch.encoder).named_parameters()
+            for n, p in backbone_parameters(batch.encoder)
         )
 
 
@@ -533,6 +561,30 @@ class R3M(AuxLoss):
     Defaults are the released models' (README: langweight 1, l1weight 1e-5;
     config: l2weight 1e-5, tcnweight 1). Metrics use the official names
     (tcnloss, rewloss, rewacc1-3, aligned, l0/l1/l2loss).
+
+    weak_checkpoint: product-of-experts training against a frozen weak
+    encoder (autoguidance's weak model, Karras et al., 2024, moved to
+    training time as in the debiasing literature: Clark et al., 2019; He et
+    al., 2019). The TCN term's InfoNCE runs on the summed logits
+    s + weak_alpha * s_weak, s_weak being the same similarities from an
+    encoder loaded from this file (an encoder_step<N>.pt of an earlier run
+    of this objective, built exactly as this encoder: a build difference is
+    an error). Only s gets gradient, so at the optimum s ~ log density
+    ratio - weak_alpha * s_weak: the encoder learns what the weak one
+    doesn't already separate. The weak logits are centred per softmax
+    (s_weak - s_weak of that softmax's positive), which leaves the softmax
+    unchanged but keeps every positive term exactly as without the weak
+    encoder, so the eps in R3M's loss acts as it does there; weak_alpha=0
+    gives the plain loss exactly. Both encoders see the same frames and the
+    same negatives (one torch.randperm per negative). The language term and
+    the L1/L2 penalties are the encoder's alone.
+    The weak encoder's BatchNorm normalises with each batch's statistics
+    (as the encoder's did when that snapshot was saved) without updating
+    its running ones, in training and in validation; everything else runs
+    in eval mode. It's reloaded from the file on resume, never saved with
+    the objective. Extra metrics with it: tcnloss/aligned are on the
+    summed logits (what's optimised); tcnloss_strong/aligned_strong on the
+    encoder's alone, tcnloss_weak/aligned_weak on the weak encoder's.
     """
     needs_clips = True
     needs_text = True
@@ -540,7 +592,8 @@ class R3M(AuxLoss):
     @classmethod
     def check_params(cls, tcn_weight=1.0, lang_weight=1.0, l1_weight=1e-5, l2_weight=1e-5,
                      num_negatives=3, hidden_dim=1024, l2dist=True, alpha=0.2,
-                     text_encoder="distilbert-base-uncased", text_dropout=True) -> None:
+                     text_encoder="distilbert-base-uncased", text_dropout=True,
+                     weak_checkpoint=None, weak_alpha=1.0) -> None:
         for name, w in (("tcn_weight", tcn_weight), ("lang_weight", lang_weight),
                         ("l1_weight", l1_weight), ("l2_weight", l2_weight)):
             if w < 0:
@@ -549,14 +602,25 @@ class R3M(AuxLoss):
             raise ValueError(f"r3m num_negatives must be a whole number >= 0, got {num_negatives}")
         if not 0.0 <= alpha < 0.5:
             raise ValueError(f"r3m alpha must be in [0, 0.5), got {alpha}")
+        if not (math.isfinite(weak_alpha) and weak_alpha >= 0):
+            raise ValueError(f"r3m weak_alpha must be >= 0, got {weak_alpha}")
+        if weak_checkpoint is not None:
+            if tcn_weight == 0:
+                raise ValueError("r3m weak_checkpoint guides the TCN term, but tcn_weight=0")
+            path = os.path.expanduser(str(weak_checkpoint))
+            if not os.path.isfile(path):
+                raise ValueError(f"r3m weak_checkpoint {weak_checkpoint!r}: no such file "
+                                 "(give an absolute path to an encoder_step<N>.pt)")
 
     def __init__(self, encoder: nn.Module, tcn_weight: float = 1.0, lang_weight: float = 1.0,
                  l1_weight: float = 1e-5, l2_weight: float = 1e-5, num_negatives: int = 3,
                  hidden_dim: int = 1024, l2dist: bool = True, alpha: float = 0.2,
-                 text_encoder: str = "distilbert-base-uncased", text_dropout: bool = True):
+                 text_encoder: str = "distilbert-base-uncased", text_dropout: bool = True,
+                 weak_checkpoint: Optional[str] = None, weak_alpha: float = 1.0):
         super().__init__(encoder)
         self.check_params(tcn_weight, lang_weight, l1_weight, l2_weight, num_negatives,
-                          hidden_dim, l2dist, alpha, text_encoder, text_dropout)
+                          hidden_dim, l2dist, alpha, text_encoder, text_dropout,
+                          weak_checkpoint, weak_alpha)
         self.text_dropout = text_dropout
         self.tcn_weight, self.lang_weight = tcn_weight, lang_weight
         self.l1_weight, self.l2_weight = l1_weight, l2_weight
@@ -566,6 +630,14 @@ class R3M(AuxLoss):
         self.encode_text = _SentenceEncoder(text_encoder)
         if lang_weight > 0:
             self.lang_rew = _LanguageReward(encoder.out_size, hidden_dim, lang_dim=768)
+        self.weak_alpha = float(weak_alpha)
+        self.weak = None
+        if weak_checkpoint is not None:
+            self.weak = _frozen_snapshot(encoder, os.path.expanduser(str(weak_checkpoint)))
+            # A submodule, so it moves with .to(device), but not part of the
+            # objective's state: checkpoint.pt doesn't carry a second encoder,
+            # and a resume reloads it from weak_checkpoint.
+            self.register_load_state_dict_post_hook(_allow_missing_weak_keys)
         # nn.Module starts in training mode without calling train(): sync the
         # text encoder's mode now, not only at the first train()/eval().
         self.train(self.training)
@@ -573,7 +645,15 @@ class R3M(AuxLoss):
     def train(self, mode: bool = True):
         super().train(mode)
         self.encode_text.train(mode and self.text_dropout)
+        if self.weak is not None:
+            _batch_stats_only(self.weak)
         return self
+
+    def state_dict(self, *args, destination=None, prefix="", keep_vars=False):
+        out = super().state_dict(*args, destination=destination, prefix=prefix, keep_vars=keep_vars)
+        for k in [k for k in out if k.startswith(prefix + "weak.")]:
+            del out[k]
+        return out
 
     def clip_sampler(self, train: bool = True) -> FrameSampler:
         return R3MFrameSampler(self.alpha if train else 0.0)
@@ -625,27 +705,92 @@ class R3M(AuxLoss):
             full_loss = full_loss + self.lang_weight * rewloss
 
         if self.tcn_weight > 0:
-            sim_0_2 = self.sim(es2, es0)
-            sim_1_2 = self.sim(es2, es1)
-            sim_0_1 = self.sim(es1, es0)
-            neg0, neg2 = [], []
-            for _ in range(self.num_negatives):
-                es0_shuf = es0[torch.randperm(bs)]
-                es2_shuf = es2[torch.randperm(bs)]
-                neg0.append(self.sim(es0, es0_shuf))
-                neg2.append(self.sim(es2, es2_shuf))
-            exp_neg0 = torch.exp(torch.stack(neg0, -1)).sum(-1) if neg0 else 0.0
-            exp_neg2 = torch.exp(torch.stack(neg2, -1)).sum(-1) if neg2 else 0.0
-            smooth1 = -torch.log(eps + torch.exp(sim_1_2) / (
-                eps + torch.exp(sim_0_2) + torch.exp(sim_1_2) + exp_neg2))
-            smooth2 = -torch.log(eps + torch.exp(sim_0_1) / (
-                eps + torch.exp(sim_0_1) + torch.exp(sim_0_2) + exp_neg0))
-            tcnloss = ((smooth1 + smooth2) / 2.0).mean()
+            # One draw per negative, in the official order (es0's, then
+            # es2's), shared by both encoders.
+            perms = [(torch.randperm(bs), torch.randperm(bs)) for _ in range(self.num_negatives)]
+            logits = self._tcn_logits(es0, es1, es2, perms)
+            if self.weak is not None:
+                frames = batch.clip_frames
+                if frames is None:
+                    raise ValueError("r3m weak_checkpoint needs batch.clip_frames (pretrain.py fills it)")
+                with torch.no_grad():
+                    with (batch.autocast or nullcontext)():
+                        weak = self.weak.encode_preprocessed(frames.reshape(-1, *frames.shape[2:]))
+                    _, _, ws0, ws1, ws2 = weak.float().reshape(bs, 5, -1).unbind(1)
+                    weak_logits = self._tcn_logits(ws0, ws1, ws2, perms)
+                    strong_only = [(p.detach(), o.detach(), [x.detach() for x in n]) for p, o, n in logits]
+                    for suffix, ls in (("_strong", strong_only), ("_weak", weak_logits)):
+                        loss_, aligned_ = self._tcn_loss(ls, eps)
+                        metrics["tcnloss" + suffix], metrics["aligned" + suffix] = loss_, aligned_
+                logits = self._centred_sum(logits, weak_logits, self.weak_alpha)
+            tcnloss, aligned = self._tcn_loss(logits, eps)
             metrics["tcnloss"] = tcnloss
-            metrics["aligned"] = ((1.0 * (sim_0_2 < sim_1_2)) * (1.0 * (sim_0_1 > sim_0_2))).mean().detach()
+            metrics["aligned"] = aligned.detach()
             full_loss = full_loss + self.tcn_weight * tcnloss
 
         return full_loss, {k: v.detach() for k, v in metrics.items()}
+
+    def _tcn_logits(self, es0, es1, es2, perms):
+        """The TCN term's two softmaxes as (positive, s_0_2, negatives):
+        s1 closer to s2 than s0 is (against es2's shuffles), and s0 closer
+        to s1 than to s2 (against es0's)."""
+        sim_0_2, sim_1_2, sim_0_1 = self.sim(es2, es0), self.sim(es2, es1), self.sim(es1, es0)
+        neg0 = [self.sim(es0, es0[p0]) for p0, _ in perms]
+        neg2 = [self.sim(es2, es2[p2]) for _, p2 in perms]
+        return [(sim_1_2, sim_0_2, neg2), (sim_0_1, sim_0_2, neg0)]
+
+    @staticmethod
+    def _centred_sum(strong, weak, alpha):
+        """strong + alpha * weak per softmax, the weak logits shifted so its
+        positive's is 0: every positive term stays the strong one."""
+        out = []
+        for (sp, so, sn), (wp, wo, wn) in zip(strong, weak):
+            out.append((sp, so + alpha * (wo - wp), [s + alpha * (w - wp) for s, w in zip(sn, wn)]))
+        return out
+
+    @staticmethod
+    def _tcn_loss(logits, eps):
+        """The official TCN loss and `aligned` from _tcn_logits' softmaxes
+        (same operations in the same order)."""
+        (pos1, o1, neg1), (pos2, o2, neg2) = logits
+        exp_neg1 = torch.exp(torch.stack(neg1, -1)).sum(-1) if neg1 else 0.0
+        exp_neg2 = torch.exp(torch.stack(neg2, -1)).sum(-1) if neg2 else 0.0
+        smooth1 = -torch.log(eps + torch.exp(pos1) / (eps + torch.exp(o1) + torch.exp(pos1) + exp_neg1))
+        smooth2 = -torch.log(eps + torch.exp(pos2) / (eps + torch.exp(pos2) + torch.exp(o2) + exp_neg2))
+        loss = ((smooth1 + smooth2) / 2.0).mean()
+        aligned = ((1.0 * (o1 < pos1)) * (1.0 * (pos2 > o2))).mean()
+        return loss, aligned
+
+
+def _frozen_snapshot(encoder: nn.Module, path: str) -> nn.Module:
+    """A frozen copy of `encoder` with the weights in `path`, loaded as
+    embedding.checkpoint loads them. The file must record the same build
+    (arch, layer, head, preprocess, frame stacking, frame size): the copy
+    encodes the encoder's own input."""
+    import copy
+    if not hasattr(encoder, "_load_checkpoint"):
+        raise TypeError(f"loading a snapshot needs an EmbeddingNet, got {type(encoder).__name__}")
+    weak = copy.deepcopy(encoder)
+    weak._load_checkpoint(path, strict_build=True)
+    weak.requires_grad_(False)
+    _batch_stats_only(weak)
+    return weak
+
+
+def _batch_stats_only(module: nn.Module) -> None:
+    """Eval mode, except BatchNorm: each batch's own statistics, running
+    statistics never updated (track_running_stats=False in train mode)."""
+    module.eval()
+    for m in module.modules():
+        if isinstance(m, nn.modules.batchnorm._BatchNorm):
+            m.track_running_stats = False
+            m.train()
+
+
+def _allow_missing_weak_keys(module, incompatible_keys):
+    """R3M's load_state_dict: its weak encoder isn't in saved states."""
+    incompatible_keys.missing_keys[:] = [
+        k for k in incompatible_keys.missing_keys if not (k.startswith("weak.") or ".weak." in k)]
 
 
 class VIPFrameSampler(FrameSampler):
@@ -831,26 +976,37 @@ class MoCo(AuxLoss):
     statistics don't change and the batch isn't split (bn_splits applies to
     encoders in train mode only); encoder.bn=adapt is rejected, since the key
     encoder's statistics wouldn't follow.
+
+    neg_window (RL only; default None: off): leave out of each query's
+    negatives the queue keys from the same episode within neg_window agent
+    steps of it -- 0: its own transition only; frame_stack - 1: every stack
+    sharing a frame with it. Needs the replay sample ids (the training
+    scripts pass them). Metric: masked_frac, the share of the queue left out.
     """
     needs_views = 2
     assumes_fresh_batches = True
 
     @classmethod
     def check_params(cls, dim=128, queue_size=65536, momentum=0.999, temperature=0.2, mlp=True,
-                     bn_splits=8) -> None:
+                     bn_splits=8, neg_window=None) -> None:
+        name_ = getattr(cls, "_registry_name", "moco")
         for name, v in (("dim", dim), ("queue_size", queue_size), ("bn_splits", bn_splits)):
             if int(v) != v or v < 1:
-                raise ValueError(f"moco {name} must be a whole number >= 1, got {v}")
+                raise ValueError(f"{name_} {name} must be a whole number >= 1, got {v}")
         if not 0.0 <= momentum < 1.0:
-            raise ValueError(f"moco momentum must be in [0, 1), got {momentum}")
+            raise ValueError(f"{name_} momentum must be in [0, 1), got {momentum}")
         if temperature <= 0:
-            raise ValueError(f"moco temperature must be > 0, got {temperature}")
+            raise ValueError(f"{name_} temperature must be > 0, got {temperature}")
+        if neg_window is not None and (isinstance(neg_window, bool) or int(neg_window) != neg_window
+                                       or neg_window < 0):
+            raise ValueError(f"{name_} neg_window must be a whole number >= 0 or null, got {neg_window}")
 
     def __init__(self, encoder: nn.Module, dim: int = 128, queue_size: int = 65536,
                  momentum: float = 0.999, temperature: float = 0.2, mlp: bool = True,
-                 bn_splits: int = 8):
+                 bn_splits: int = 8, neg_window: Optional[int] = None):
         super().__init__(encoder)
-        self.check_params(dim, queue_size, momentum, temperature, mlp, bn_splits)
+        self.check_params(dim, queue_size, momentum, temperature, mlp, bn_splits, neg_window)
+        self.neg_window = None if neg_window is None else int(neg_window)
         import copy
         d = encoder.out_size
         self.head = (nn.Sequential(nn.Linear(d, d), nn.ReLU(inplace=True), nn.Linear(d, dim))
@@ -861,7 +1017,14 @@ class MoCo(AuxLoss):
         self.key_head = copy.deepcopy(self.head).requires_grad_(False)
         self.register_buffer("queue", F.normalize(torch.randn(int(dim), int(queue_size)), dim=0))
         self.register_buffer("queue_ptr", torch.zeros((), dtype=torch.long))
+        if self.neg_window is not None:
+            # Each column's (episode, step); -1: no sample (the initial random keys).
+            self.register_buffer("queue_ids", torch.full((2, int(queue_size)), -1, dtype=torch.long))
         self.momentum, self.temperature, self.bn_splits = momentum, temperature, int(bn_splits)
+
+    @property
+    def needs_sample_ids(self) -> bool:
+        return self.neg_window is not None
 
     @torch.no_grad()
     def _momentum_update(self, encoder):
@@ -882,14 +1045,32 @@ class MoCo(AuxLoss):
         return F.normalize(out.float(), dim=1)
 
     @torch.no_grad()
-    def _enqueue(self, k):
+    def _enqueue(self, k, ids=None):
         size = self.queue.shape[1]
         idx = (self.queue_ptr + torch.arange(len(k), device=k.device)) % size
         self.queue[:, idx] = k.T
+        if self.neg_window is not None:
+            self.queue_ids[:, idx] = ids.T
         self.queue_ptr.copy_((self.queue_ptr + len(k)) % size)
+
+    def _sample_ids(self, batch: AuxBatch):
+        """The batch's (episode, step) ids, (B, 2), with neg_window; else None."""
+        if self.neg_window is None:
+            return None
+        if batch.sample_ids is None:
+            raise ValueError(f"{type(self).__name__} neg_window needs the replay sample ids "
+                             "(AuxBatch.sample_ids)")
+        return batch.sample_ids.to(self.queue_ids.device, torch.long)
+
+    def _neg_mask(self, ids):
+        """(B, queue_size): queue keys within neg_window steps of each
+        query in its episode."""
+        same = ids[:, :1] == self.queue_ids[:1]
+        return same & ((ids[:, 1:] - self.queue_ids[1:]).abs() <= self.neg_window)
 
     def forward(self, batch: AuxBatch):
         x_q, x_k = batch.views[0], batch.views[1]
+        ids = self._sample_ids(batch)
         with (batch.autocast or nullcontext)():
             q = self._project(batch.encoder, self.head, x_q)
             with torch.no_grad():
@@ -897,12 +1078,158 @@ class MoCo(AuxLoss):
                     self._momentum_update(batch.encoder)
                 k = self._project(self.key_encoder, self.key_head, x_k,
                                   perm=torch.randperm(len(x_k), device=x_k.device))
-        logits = torch.cat([(q * k).sum(1, keepdim=True), q @ self.queue.clone()], dim=1) / self.temperature
+        neg = q @ self.queue.clone()
+        metrics = {}
+        if ids is not None:
+            mask = self._neg_mask(ids)
+            neg = neg.masked_fill(mask, float("-inf"))
+            metrics["masked_frac"] = mask.float().mean()
+        logits = torch.cat([(q * k).sum(1, keepdim=True), neg], dim=1) / self.temperature
         target = torch.zeros(len(q), dtype=torch.long, device=q.device)
         loss = F.cross_entropy(logits, target)
         if self.training:
-            self._enqueue(k)
-        return loss, {"acc1": (logits.argmax(1) == 0).float().mean().detach()}
+            self._enqueue(k, ids)
+        return loss, {"acc1": (logits.argmax(1) == 0).float().mean().detach(), **metrics}
+
+
+@register_aux_loss("poe_moco")
+class PoEMoCo(MoCo):
+    """MoCo on a two-stream encoder (embedding.two_stream, src/two_stream.py)
+    as a product of experts with a weak expert on the frozen stream: the
+    trainable stream learns what the frozen one doesn't already separate.
+
+      strong  queries: head(theta_ft features); keys: key_head on a momentum
+              copy of the trainable stream (the encoder's `ema` branch,
+              created here: in a shared trunk, only the trained modules)
+      weak    queries: weak_head(theta_0 features); keys: weak_key_head on
+              theta_0 itself (frozen, no copy needed)
+
+    loss_weak = InfoNCE(logits_w) trains weak_head only (theta_0 is frozen).
+    loss_strong = InfoNCE(logits_s + alpha * logits_w.detach()) trains the
+    trainable stream and head: negatives the weak expert already separates
+    give little gradient. alpha=0 is MoCo on the trainable stream (the same
+    loss_strong, keys and queue), with the weak expert trained alongside.
+    The loss is loss_strong + loss_weak. Cross-entropy is an exact
+    log-softmax, so the weak logits need no centring.
+
+    Both queues share one pointer, so column j of each holds the same replay
+    sample's key (and its ids, with neg_window). One key permutation serves
+    both experts. The query is the task view's two-stream encode
+    (batch.feats_aug, views[0]), not encoded again: stage=both, or aux.
+    head and weak_head are separate optimizer groups (param_groups), each
+    clipped on its own, so the weak head doesn't change head's clipping.
+
+    Metrics: acc1 (the summed logits), acc1_strong, acc1_weak, loss_strong,
+    loss_weak, stream_cos (cosine between the two streams' query features:
+    1 at the start, falling as theta_ft drifts), masked_frac (neg_window).
+    """
+    _registry_name = "poe_moco"
+    needs_views = 2
+    needs_augmented = True
+    assumes_fresh_batches = True
+
+    @classmethod
+    def check_params(cls, dim=128, queue_size=65536, momentum=0.999, temperature=0.2, mlp=True,
+                     bn_splits=8, neg_window=None, alpha=1.0) -> None:
+        super().check_params(dim, queue_size, momentum, temperature, mlp, bn_splits, neg_window)
+        if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not alpha >= 0:
+            raise ValueError(f"poe_moco alpha must be >= 0, got {alpha!r}")
+
+    def __init__(self, encoder: nn.Module, dim: int = 128, queue_size: int = 65536,
+                 momentum: float = 0.999, temperature: float = 0.2, mlp: bool = True,
+                 bn_splits: int = 8, neg_window: Optional[int] = None, alpha: float = 1.0):
+        AuxLoss.__init__(self, encoder)
+        self.check_params(dim, queue_size, momentum, temperature, mlp, bn_splits, neg_window, alpha)
+        if not hasattr(encoder, "encode_branches"):
+            raise ValueError("poe_moco needs a two-stream encoder: set ++embedding.two_stream=true")
+        import copy
+        d = encoder.stream_dim
+        self.neg_window = None if neg_window is None else int(neg_window)
+        self.alpha = float(alpha)
+        mk = lambda: (nn.Sequential(nn.Linear(d, d), nn.ReLU(inplace=True), nn.Linear(d, dim))  # noqa: E731
+                      if mlp else nn.Linear(d, dim))
+        self.head = mk()
+        self.weak_head = mk()
+        self.key_head = copy.deepcopy(self.head).requires_grad_(False)
+        self.weak_key_head = copy.deepcopy(self.weak_head).requires_grad_(False)
+        encoder.add_branch("ema", copy_of="trainable")
+        self.register_buffer("queue_s", F.normalize(torch.randn(int(dim), int(queue_size)), dim=0))
+        self.register_buffer("queue_w", F.normalize(torch.randn(int(dim), int(queue_size)), dim=0))
+        self.register_buffer("queue_ptr", torch.zeros((), dtype=torch.long))
+        if self.neg_window is not None:
+            self.register_buffer("queue_ids", torch.full((2, int(queue_size)), -1, dtype=torch.long))
+        self.momentum, self.temperature, self.bn_splits = momentum, temperature, int(bn_splits)
+
+    def param_groups(self):
+        return [list(self.head.parameters()), list(self.weak_head.parameters())]
+
+    @torch.no_grad()
+    def _momentum_update(self, encoder):
+        m = self.momentum
+        pairs = [(encoder.branch_parameters("trainable"), encoder.branch_parameters("ema")),
+                 (list(self.head.parameters()), list(self.key_head.parameters())),
+                 (list(self.weak_head.parameters()), list(self.weak_key_head.parameters()))]
+        for qs, ks in pairs:
+            for pq, pk in zip(qs, ks):
+                pk.mul_(m).add_(pq.detach(), alpha=1 - m)
+
+    @torch.no_grad()
+    def _enqueue(self, k, kw, ids=None):
+        size = self.queue_s.shape[1]
+        idx = (self.queue_ptr + torch.arange(len(k), device=k.device)) % size
+        self.queue_s[:, idx] = k.T
+        self.queue_w[:, idx] = kw.T
+        if self.neg_window is not None:
+            self.queue_ids[:, idx] = ids.T
+        self.queue_ptr.copy_((self.queue_ptr + len(k)) % size)
+
+    def forward(self, batch: AuxBatch):
+        loss_strong, loss_weak, metrics = self.losses(batch)
+        return loss_strong + loss_weak, metrics
+
+    def losses(self, batch: AuxBatch):
+        """(loss_strong, loss_weak, metrics): forward() before summing."""
+        enc = batch.encoder
+        x_q, x_k = batch.views[0], batch.views[1]
+        if x_q is not batch.obs_aug or batch.feats_aug is None:
+            raise ValueError("poe_moco reads its query from the task view's encode (batch.feats_aug), "
+                             "which must be views[0]")
+        ids = self._sample_ids(batch)
+        d = enc.stream_dim
+        z0, zft = batch.feats_aug[:, :d].detach(), batch.feats_aug[:, d:]
+        with (batch.autocast or nullcontext)():
+            q = F.normalize(self.head(zft).float(), dim=1)
+            qw = F.normalize(self.weak_head(z0).float(), dim=1)
+            with torch.no_grad():
+                if self.training:
+                    self._momentum_update(enc)
+                perm = torch.randperm(len(x_k), device=x_k.device)
+                f = enc.encode_branches(x_k[perm], ("frozen", "ema"))[torch.argsort(perm)]
+                kw = F.normalize(self.weak_key_head(f[:, :d]).float(), dim=1)
+                k = F.normalize(self.key_head(f[:, d:]).float(), dim=1)
+        neg_s, neg_w = q @ self.queue_s.clone(), qw @ self.queue_w.clone()
+        logits_s = torch.cat([(q * k).sum(1, keepdim=True), neg_s], dim=1) / self.temperature
+        logits_w = torch.cat([(qw * kw).sum(1, keepdim=True), neg_w], dim=1) / self.temperature
+        combined = logits_s if self.alpha == 0 else logits_s + self.alpha * logits_w.detach()
+        metrics = {}
+        if ids is not None:
+            # Masked after summing (alpha * -inf would be nan at alpha=0).
+            m = self._neg_mask(ids)
+            mask = torch.cat([torch.zeros_like(m[:, :1]), m], dim=1)       # never the positive
+            logits_s, logits_w, combined = (x.masked_fill(mask, float("-inf"))
+                                            for x in (logits_s, logits_w, combined))
+            metrics["masked_frac"] = mask[:, 1:].float().mean()
+        target = torch.zeros(len(q), dtype=torch.long, device=q.device)
+        loss_strong = F.cross_entropy(combined, target)
+        loss_weak = F.cross_entropy(logits_w, target)
+        if self.training:
+            self._enqueue(k, kw, ids)
+        with torch.no_grad():
+            acc = lambda x: (x.argmax(1) == 0).float().mean()  # noqa: E731
+            metrics.update(acc1=acc(combined), acc1_strong=acc(logits_s), acc1_weak=acc(logits_w),
+                           loss_strong=loss_strong.detach(), loss_weak=loss_weak.detach(),
+                           stream_cos=F.cosine_similarity(z0.float(), zft.detach().float(), dim=1).mean())
+        return loss_strong, loss_weak, metrics
 
 
 @register_aux_loss("mae")
@@ -1050,9 +1377,15 @@ def encoder_param_groups(encoder: nn.Module, terms: List[AuxTerm], aux_lr: Optio
     at aux_lr. They start from a random init, so they usually want a far higher
     rate than a pretrained encoder (null: the same rate)."""
     groups = [{"params": list(encoder.parameters())}]
-    owned = [p for t in terms for p in t.loss.parameters() if p.requires_grad]
+    lr = {} if aux_lr is None else {"lr": float(aux_lr)}
+    owned = [p for t in terms if t.loss.param_groups() is None
+             for p in t.loss.parameters() if p.requires_grad]
     if owned:
-        groups.append({"params": owned} if aux_lr is None else {"params": owned, "lr": float(aux_lr)})
+        groups.append({"params": owned, **lr})
+    for t in terms:
+        for ps in t.loss.param_groups() or []:
+            if ps:
+                groups.append({"params": list(ps), **lr})
     return groups
 
 

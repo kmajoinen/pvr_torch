@@ -34,7 +34,7 @@ python pretrain.py +experiment=<x> pretrain_data=<y> embedding=<z> augmentation=
 
 | choice | option | available now | planned |
 |---|---|---|---|
-| **algorithm** (*x*) | `+experiment=` preset, or `objectives=[...]` | R3M (also on a ViT, experimental), VIP, supervised classification, MoCo v2, MAE (MVP-style on video frames) | DINO, DynaMo, LIV |
+| **algorithm** (*x*) | `+experiment=` preset, or `objectives=[...]` | R3M (also on a ViT, and against a frozen weak encoder, both experimental), VIP, supervised classification, MoCo v2, MAE (MVP-style on video frames) | DINO, DynaMo, LIV |
 | **data** (*y*) | `pretrain_data=` | Something-Something v2 as video clips + text, SSv2 frames as images, ImageNet-1k, any ImageFolder-layout image set | Ego4D-style data (needs a prep script) |
 | **architecture** (*z*) | `embedding=` | ResNet-18/34/50; small 5-layer CNN; ViT-S/16, ViT-B/16, ViT-L/16 (MAE layout); DINOv2 and OpenCLIP ViTs experimental | — |
 | **augmentation** (*k*) | `augmentation=` | 8 transforms (plus `none`), combinable into pipelines; presets for R3M/VIP and MoCo v2 | — |
@@ -159,6 +159,7 @@ Each line reads as "pretrain with *x*, on *y*, with *z*, and *k*". Data paths
 | R3M / SSv2 / ResNet-50 / R3M crop (the completed run) | `+experiment=r3m` | done |
 | R3M / SSv2 / ViT-S/16 / R3M crop, ViT optimiser settings | `+experiment=r3m_vit` | experimental |
 | R3M without language (time-contrastive only) / SSv2 / ResNet-18 / R3M crop | `+experiment=r3m embedding=resnet18 objectives.0.lang_weight=0` | ready |
+| R3M against a weak encoder (an early snapshot) / SSv2 / ResNet-50 / R3M crop | `+experiment=r3m +objectives.0.weak_checkpoint=<encoder_step<N>.pt> +objectives.0.weak_alpha=1.0` | experimental (CPU-tested) |
 | VIP / SSv2 / ResNet-50 + fc / VIP crop | `+experiment=vip` | ready |
 | VIP with 3 negatives / SSv2 / ResNet-18 / VIP crop | `+experiment=vip embedding=resnet18 objectives.0.num_negatives=3` | ready |
 | supervised / ImageNet / ResNet-18 / flip (the completed run) | `+experiment=imagenet_supervised embedding=resnet18 perf.amp_bf16=true` | done |
@@ -237,10 +238,10 @@ run's `embedding.yaml` lists every field.)
 | | options |
 |---|---|
 | agents | SAC (`train_sac.py`), DrQ-v2 (`train_drqv2.py`), XQC (`train_xqc.py`; its pixel recipe: `train_drqv2.py algo=drqv2_xqc`), DQN and discrete SAC for discrete actions (`train_discrete.py`), behavioural cloning (`train_bc.py`) |
-| environments | DeepMind Control (any domain/task), Adroit (door, hammer, pen, relocate), Meta-World (any task, success tracked), Shadow Dexterous Hand (block/egg/pen in-hand rotation, reach; success tracked), FrankaKitchen, Pendulum, BipedalWalker (needs Box2D); pixels or state; CarRacing configured (needs Box2D too, not yet tested on the cluster); FourRooms; first-person navigation from pixels: MiniWorld (success tracked), ViZDoom, Craftium (discrete actions: `train_discrete.py`) |
+| environments | DeepMind Control (any domain/task), Adroit (door, hammer, pen, relocate), Meta-World (any task, success tracked), Shadow Dexterous Hand (block/egg/pen in-hand rotation, reach; success tracked), FrankaKitchen, Pendulum, BipedalWalker (needs Box2D); pixels or state; CarRacing configured (needs Box2D too, not yet tested on the cluster); FourRooms; first-person navigation from pixels (MiniWorld and ViZDoom MyWayHome from state too): MiniWorld (success tracked), ViZDoom, Craftium (discrete actions: `train_discrete.py`) |
 | BC datasets | V-D4RL, Minari, pickled trajectories |
-| encoder use | frozen (features cached in the buffer), or fine-tuned from the critic, actor, both, or the BC loss -- the whole encoder, its head, or chosen modules only (`encoder.trainable=[layer3]`); BatchNorm adaptation; frame stacking. How it connects and which gradients reach it: `GUIDE.md`, section 3 |
-| auxiliary losses | `l2sp`, `aug_consistency`; **ready, no full run yet:** `ema_consistency` (distance to an EMA copy of the encoder), `reconstruction` (SAC-AE, or a probe with `grad: false`), `moco` (CURL-style), `mae` |
+| encoder use | frozen (features cached in the buffer), or fine-tuned from the critic, actor, both, or the BC loss -- the whole encoder, its head, or chosen modules only (`encoder.trainable=[layer3]`); BatchNorm adaptation; frame stacking; a two-stream encoder, the frozen encoder next to a trainable copy (`embedding.two_stream`, experimental: CPU-tested, no GPU run yet). How it connects and which gradients reach it: `GUIDE.md`, section 3 |
+| auxiliary losses | `l2sp`, `aug_consistency`; **ready, no full run yet:** `ema_consistency` (distance to an EMA copy of the encoder), `reconstruction` (SAC-AE, or a probe with `grad: false`), `moco` (CURL-style; `neg_window` leaves a sample's temporal neighbours out of its negatives), `mae`; **experimental:** `poe_moco` (two-stream: MoCo on the trainable copy against a weak expert on the frozen one) |
 | augmentation | the same transforms, plus a SVEA/PIE-G "strong view" loss; `+experiment=pieg` preset |
 | replay buffer | in RAM or on a node-local SSD (memory-mapped), optionally with lossless compression (zstd, lz4, zlib); n-step returns with correct episode boundaries |
 | embeddings | every architecture above plus about 30 released models (section 5) |

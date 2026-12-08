@@ -145,6 +145,16 @@ Only `configs/env/*.yaml` files that have a `builder:` field work with
     timeouts. MyWayHome ends only at the vest, so it logs
     `eval/success_rate`; the other scenarios don't. ViZDoom writes `_vizdoom/` and `_vizdoom.ini` into the run
     directory.
+  - State versions, for a state baseline (`embedding=none`, `builder: state`):
+    `miniworld_state.yaml` is the agent's position and heading plus the box's
+    position, 6 numbers scaled to [-1, 1] by the world's bounds. MiniWorld has
+    no momentum, so that is the whole state wherever the layout is fixed; the
+    Maze tasks draw a new maze each episode, which it leaves out. It still
+    renders (unused) 80x60 frames, so it needs the same GL libraries.
+    `vizdoom_state.yaml` is the player's position, heading and velocity, read
+    from the game: the whole state in MyWayHome, where the vest is fixed.
+    Other scenarios are refused, since their enemies and items would be left
+    out. Craftium has no state version.
   - `craftium_pixels.yaml` (`Craftium/Room-v0`). Craftium isn't on PyPI and
     its wheel pins `gymnasium==0.29.1`, so install it without dependencies
     (see `requirements.txt`). x86_64 only: Roihu's GH200 nodes would need a
@@ -165,7 +175,10 @@ Only `configs/env/*.yaml` files that have a `builder:` field work with
     control. `reset()` returns the previous episode's last frame. The config
     keeps 10 evaluation episodes (`env.n_episodes_test`, which overrides
     `algo.n_episodes_test` in every RL script). A run that SLURM kills (time
-    limit: SIGTERM) leaves its `luanti-run-*` directory behind. Needs `libEGL`. Craftium
+    limit: SIGTERM) leaves its `luanti-run-*` directory behind. Luanti leaks
+    about one frame per step (+0.15 GB per 1,000 steps at 224 px, which
+    OOM-killed a 64 GB run), so a reset restarts it once it holds more than
+    3 GB (`_CraftiumAdapter.MAX_LUANTI_GB`). Needs `libEGL`. Craftium
     drops the environment its Luanti process starts with, `LD_LIBRARY_PATH`
     included; an adapter passes it on.
 
@@ -579,6 +592,13 @@ buffer_obs: auto     # SAC only: auto | features | pixels
     encoder (no `layer`, `head` or `frame_stack`); `decoder_depth=2` or so
     makes it cheaper per update. `supervised`, `r3m` and `vip` stay
     `pretrain.py`-only: replay buffers have no labels or clips.
+  - `moco`'s `neg_window` (default null: off; RL only) leaves out of each
+    query's negatives the queue keys from the same episode within that many
+    agent steps: 0 drops only the query's own transition, `frame_stack - 1`
+    every stack sharing a frame with it. The training scripts pass each
+    sample's (episode, step) from the replay buffer. Logs
+    `train/aux/moco/masked_frac`.
+  - `poe_moco` needs a two-stream encoder (below).
 
   To add your own, subclass `AuxLoss` in `src/losses.py` and decorate it
   with `@register_aux_loss("name")`; the file's docstring has the contract.
@@ -685,6 +705,74 @@ buffer_obs: auto     # SAC only: auto | features | pixels
   `grad_clip` → `encoder.lr`/`betas`/`grad_clip`, `aux_loss: l2sp` +
   `aux_weight: w` → `encoder.aux: [{name: l2sp, weight: w}]`, and the old
   slow-frozen mode → `buffer_obs=pixels`.
+
+### Two-stream encoder (complementary fine-tuning)
+
+`++embedding.two_stream=true` (experimental; `train_sac.py`,
+`train_drqv2.py`, `train_xqc.py`): the agent sees the pretrained encoder
+θ_0, frozen, next to a copy θ_ft that trains, `[θ_0(o), θ_ft(o)]`, twice
+the usual width. θ_ft trains as the encoder would (`encoder.grads`,
+`encoder.trainable`); θ_0's features stay in the input whatever θ_ft does
+(side-tuning). `src/two_stream.py`.
+- **Shared trunk.** With `encoder.trainable` a module list (or `head`), only
+  the listed modules exist twice; everything before them runs once per
+  encode and is shared, so `[layer4.1, layer4.2]` costs about two extra
+  ResNet blocks, not a second encoder. Checked at startup against the plain
+  encoder (an architecture whose later layers aren't batch-first fails
+  there). With `encoder.trainable=all`, or `embedding.second_checkpoint`,
+  the streams are two whole networks (a note is printed).
+- **`poe_moco`** (`alpha`, default 1.0; MoCo's params; `neg_window`): MoCo
+  on the trainable stream as a product of experts with a weak expert on
+  θ_0. The weak expert (its own head on θ_0's features) trains on its own
+  InfoNCE; the strong loss is InfoNCE on `logits_strong + alpha *
+  logits_weak` (weak part detached), so negatives θ_0 already separates
+  give θ_ft little gradient. `alpha: 0` is MoCo on the trainable stream
+  (same loss, keys and queue as `moco`), with the weak expert trained
+  alongside. The query reuses the task view's encode, so it needs
+  `augmentation.stage` `aux` or `both`; keys come from a momentum copy of
+  the trainable stream (of the trained modules only, in a shared trunk).
+  Its two heads are separate optimizer groups, clipped on their own. Logs
+  `acc1` (summed logits), `acc1_strong`, `acc1_weak`, `loss_strong`,
+  `loss_weak`, `stream_cos` (cosine between the two streams' features: 1
+  at the start) and `masked_frac`. On replay frames, the negatives θ_0
+  can't separate are mostly neighbouring states; `neg_window` keeps
+  near-duplicates out (`frame_stack - 1` covers stacks sharing a frame).
+- **Allowed with it:** aux `poe_moco` and `l2sp` (both, like the drift
+  metric, count only parameters that train). Rejected: `moco` (use
+  `poe_moco`, `alpha: 0`), other aux losses, `encoder.bn=adapt`, a frozen
+  encoder without `second_checkpoint` (two identical streams;
+  `++embedding.allow_identical_streams=true` allows it as a width control),
+  a trainable head (`linear`/`fc`) not loaded from the checkpoint (the
+  frozen stream would keep a random one), `train_bc.py` and
+  `train_discrete.py`.
+- **Saving and reloading.** `best_encoder.pt` and `final_checkpoint.pt` hold
+  θ_ft as a plain encoder (`two_stream: true` in the record), loadable alone
+  with `embedding=custom_checkpoint`. Both streams again (evaluation, probes):
+  θ_0's embedding settings plus `++embedding.two_stream=true
+  ++embedding.second_checkpoint=<run>/best_encoder.pt`; the file must be
+  built as θ_0 (a difference is an error). A resumed run restores both
+  streams and the momentum copy. Run names get `-2s`; `embedding_std`
+  measures θ_ft's half.
+- **Any two encoders side by side**, frozen: `embedding.checkpoint` for the
+  first and `++embedding.second_checkpoint` for the second, e.g. R3M's weak
+  snapshot and the encoder trained against it (`weak_checkpoint`, above):
+  ```bash
+  python probe_encoder.py env=dm_control_pixels embedding=custom_checkpoint \
+      embedding.arch=resnet50 embedding.name=r3m_weak_plus_poe \
+      embedding.checkpoint=$WEAK/encoder_step0100000.pt \
+      ++embedding.two_stream=true ++embedding.second_checkpoint=$POE/encoder_step1000000.pt
+  ```
+- `run/comp_ft_dmc.sh`: the comparison on DMC (XQC, critic gradients,
+  `[layer4.1, layer4.2]`): `moco` on the plain encoder, then two-stream
+  `poe_moco` at `alpha` 0 and `ALPHA` (default 1), all with `NEG_WINDOW`
+  (default 2), saving on.
+
+```bash
+python train_xqc.py env=dm_control_pixels embedding=r3m_resnet50 ++embedding.frame_stack=3 \
+    ++embedding.two_stream=true encoder.grads=critic 'encoder.trainable=[layer4.1,layer4.2]' \
+    encoder.aux_lr=1e-3 augmentation=random_shift augmentation.stage=both \
+    'encoder.aux=[{name:poe_moco,weight:1.0,queue_size:4096,neg_window:2,alpha:1.0}]'
+```
 
 ### Example commands
 ```bash
@@ -1100,6 +1188,36 @@ official code:
   distribution: torchvision's own sampling);
 - one GPU, no DataParallel; logged values are interval averages.
 
+*R3M against a weak encoder* (experimental; `weak_checkpoint`,
+`weak_alpha`): product-of-experts training, autoguidance's weak model
+(Karras et al., 2024) moved to training time. The time-contrastive term's
+softmaxes run on `s + weak_alpha * s_weak`, where `s_weak` are the same
+similarities, on the same frames and negatives, from a frozen encoder loaded
+from `weak_checkpoint` -- an `encoder_step<N>.pt` of an earlier run of this
+objective (an early snapshot of a completed run is the natural choice; give
+an absolute path). Only the encoder's own similarities get gradient, so it
+learns what the weak encoder doesn't already separate: negatives the weak one
+tells apart easily give almost no gradient. The weak similarities are
+centred per softmax (minus that softmax's positive), which leaves the
+softmax unchanged but keeps every positive term as in the plain loss, so
+`weak_alpha=0` is the plain loss exactly. The language term and L1/L2
+penalties are the encoder's alone. The snapshot must be built exactly as
+this encoder (same `embedding.*` and frame size; a difference is an error).
+Its BatchNorm normalises with each batch's statistics, as when it was saved,
+and never updates its running ones, in validation too; the rest runs in
+eval mode. It isn't saved in `checkpoint.pt`: a resumed run reloads it from
+`weak_checkpoint` (a changed objective setting is reported on resume). Extra
+cost: one gradient-free encoder pass per step. Logged with it:
+`tcnloss`/`aligned` on the summed similarities (what's optimised),
+`tcnloss_strong`/`aligned_strong` on the encoder's own,
+`tcnloss_weak`/`aligned_weak` on the weak encoder's (should match the
+snapshot run's `aligned` at that step).
+```bash
+python pretrain.py +experiment=r3m pretrain_data.root=/path/to/ssv2 \
+    +objectives.0.weak_checkpoint=/path/to/r3m_run/encoder_step0100000.pt \
+    +objectives.0.weak_alpha=1.0
+```
+
 **R3M on a ViT** (`configs/experiment/r3m_vit.yaml`): the `r3m` preset
 (objective, weights, frame sampling, per-video crop, SSv2 clips) on MVP's
 ViT-S/16 from scratch, with ViT training settings instead of R3M's ResNet
@@ -1416,6 +1534,125 @@ labels are rejected in `encoder.aux`, since replay buffers hold none of them;
 image objectives without labels also work there (`moco`, `mae`), on views
 made from the frames.
 
+## Continuing RL runs, chunks and early discard
+
+`train_sac.py`, `train_xqc.py`, `train_drqv2.py` and `train_discrete.py` can
+stop and continue a run across jobs (`src/rl/resume.py`; `resume.*` and
+`gate.*` in `configs/config_sac.yaml`). A run lives in its run directory: a
+job that finds `<run dir>/checkpoint.pt` continues from it
+(`resume.enabled`, on by default). The run directory must therefore stay
+the same across a run's jobs: no `${now:...}` or job id in
+`hydra.run.dir`.
+
+- **What carries over:** networks, target networks, optimizers,
+  temperature, reward normaliser, the encoder and its optimizer when it
+  trains, counters and learning-rate schedules, every RNG, the evaluation
+  history and the gate's verdict. The W&B run continues under the same id.
+  A resumed job may change only `resume.*`, `gate.*`, `timing.*`,
+  `wandb.*`, `save.*`, `device` and `perf.*`; anything else stops it with
+  a list of what differs.
+- **The replay buffer** (`resume.buffer`). Every training episode resets with
+  its own seed, derived from the run's seed and the episode number. Every
+  step's actions, reward and end flags go to `replay_log.npz` (tens of MB),
+  saved at every stop. There are three modes:
+  - `saved`: the buffer itself is written at every stop
+    (`replay_buffer_<step>/`) and read back. An episode interrupted by the
+    stop is cut, and the next job starts a new one. Its last transition is
+    dropped, because its next observation was never stored: the slot becomes
+    the previous transition's final observation, ended like a time limit.
+    The log marks the cut.
+  - `replay`: the next job rebuilds the buffer by replaying the logged
+    actions through a fresh env, including the interrupted episode. It
+    checks every reward and end flag against the log, and stops if the env
+    doesn't reproduce (e.g. MuJoCo on another CPU architecture). So continue
+    a run on the cluster it started on. A run chunked and resumed this way
+    ends bit-identical to an uninterrupted one on CPU
+    (`tests/test_resume.py`); on GPUs, re-rendered or re-encoded observations
+    can differ in the last bits. Every resume replays back to the buffer's
+    start, which costs stepping, rendering and encoding those steps.
+  - `auto`, the default: `saved` for feature and state buffers, `replay` for
+    pixel buffers. A feature buffer is small enough to write (1M x 2048
+    float32 is 8 GB), and replaying it would cost about as much as training
+    did, since rendering and encoding dominate a frozen-encoder step. With 20%
+    chunks and a buffer as long as the run, the replays would add up to twice
+    the run's steps. A pixel buffer is large, and its replay only renders,
+    while updates dominate a pixel run.
+
+  The folder of a `discarded` run's saved buffer is deleted. Continuing such
+  a run rebuilds the buffer from the log, which records the cuts, so a run
+  can switch modes. The folder is also deleted when a run finishes.
+
+  **Disk in saved mode:** each stop rewrites the run's buffer in its run
+  directory. The old copy is deleted first, so a run never holds more than
+  one. An array's tasks reach their chunk ends together, so 100 feature runs
+  x 8 GB means about 0.8 TB of scratch, all written at once. Check the quota
+  against runs x buffer size. A write that fails (disk full, quota) doesn't
+  stall the run: the checkpoint keeps only the log, and the next job
+  rebuilds the buffer by replay. Each save prints its size and time. Time
+  one under load before relying on a signal-triggered save, which has to
+  finish inside the signal's lead time (600 s above).
+- **Chunks:** with `resume.chunk=0.2` (or a step count), each job trains
+  that many steps, saves, writes `paused` and stops. The same command
+  continues the run in the next job, so each submission only asks for one
+  chunk's time. `resume.every=N` also checkpoints every N steps without
+  stopping, which protects against crashes and hard kills.
+- **Time limits:** a job saves and stops (`preempted`) at the next step when
+  it gets SIGUSR1 or SIGTERM. The flag is process-wide, so a `hydra -m`
+  sweep starts nothing more after it. Slurm sends SIGTERM at the time limit
+  but follows it with SIGKILL after `KillWait` (often 30 s), so ask for an
+  earlier signal:
+  - **python under `srun`**, as in `run/bench_*.sh`: `#SBATCH
+    --signal=USR1@600` sends it to the job step, so python gets it directly.
+  - **python started in the background of the batch script**, as in the
+    seed-packed `run/bench_*_packed.sh`: `#SBATCH --signal=B:USR1@600`
+    reaches only the batch shell, which must pass it on. Bash runs a trap
+    only once its foreground command returns, so python has to run in the
+    background, with `wait`. After the trap fires, the script must wait
+    again; otherwise it exits while python is still saving, and a run that
+    always hits its time limit would redo the same chunk forever.
+    ```bash
+    #SBATCH --signal=B:USR1@600
+    trap 'kill -USR1 "${PIDS[@]}" 2>/dev/null' USR1
+    ...
+    for p in "${PIDS[@]}"; do while kill -0 $p 2>/dev/null; do wait $p; done; done
+    ```
+- **One job per run:** a job that finds its run marked `running` by another
+  Slurm job still in the queue (`squeue`) exits without touching it. So
+  resubmitting an array while some of its tasks still run doesn't make two
+  jobs overwrite each other's checkpoint, log and W&B run. If `squeue` can't
+  answer (a controller timeout, or no `squeue` inside a container), the
+  other job counts as alive and this one exits; just resubmit it. Only
+  Slurm's "Invalid job id", or an empty listing, counts as gone.
+- **The gate (early discard):** at the first evaluation at or after
+  `gate.at` (steps, or a fraction of the run), the mean of the last
+  `gate.window` evaluations' `gate.metric` (`return` or `success`) is
+  compared with `gate.threshold`. The verdict goes to `run_status.json`,
+  W&B (`gate/value`, `gate/passed`) and the log.
+  - `gate.action=record`, the default, never stops a run. Without a
+    threshold it only records the value: use it to collect data for
+    choosing thresholds.
+  - `gate.action=stop` also stops a failing run (`discarded`). The run keeps
+    its checkpoint, so it can still be continued later: resubmit with
+    `gate.action=record`.
+  - The verdict is taken once per run.
+
+  Thresholds depend on the env (door and Meta-World learn late); fit them on
+  earlier runs' curves before using `stop`.
+- **Where a run is:** `run_status.json` holds the run's state: `running`,
+  `paused`, `preempted`, `discarded` or `finished`, with its step and the
+  gate's verdict. A job started on a finished run, or on a discarded run
+  whose gate still says stop, exits at once. So the same array script can
+  simply be resubmitted until every run is done or discarded. Scripts and
+  people read the state with:
+  ```bash
+  python -m src.rl.resume state <run dir>     # one word: new, running, paused, preempted, discarded, finished
+  python -m src.rl.resume summary outputs/    # a table of every run below a folder
+  ```
+
+A typical chunked grid: `resume.chunk=0.2 gate.at=0.4 gate.window=2`, run
+dirs without the job id, `--time` for one chunk plus the replay. Resubmit
+the same array script after each round.
+
 ## Estimating run time
 
 `train_sac.py`, `train_drqv2.py` and `pretrain.py` estimate their remaining
@@ -1429,12 +1666,12 @@ nothing per step):
   speed), with evaluation and checkpoint time measured separately and added
   for the evaluations still to come (counted as each script runs them: none
   during SAC/DrQ-v2's warm-up; `pretrain.py` also validates at the last step
-  and saves `checkpoint.pt` with every validation; the RL scripts save once,
-  at the end). The warm-up (random actions, no updates) is a separate,
+  and saves `checkpoint.pt` with every validation; the RL scripts save at
+  the end, and at chunk ends and signals, see "Continuing RL runs" above). The warm-up (random actions, no updates) is a separate,
   faster phase; the estimate appears once training proper has a measured
   rate. In a resumed run `elapsed=` includes the earlier jobs.
-  `charts/SPS` is unchanged (steps since the start / total time, so it's
-  inflated by the warm-up early on).
+  `charts/SPS` is this job's steps / this job's time (so it's inflated by
+  the warm-up early on).
 - **`timing.json`** in the run directory: the measured rates, evaluation
   cost, GPU and the settings that drive the cost, rewritten at every log.
 - **Before a long run: benchmark mode.** `timing.benchmark_steps=N` trains N

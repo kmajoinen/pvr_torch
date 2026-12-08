@@ -227,3 +227,201 @@ def _parity(lang_w, tcn_w, monkeypatch, real_text):
             assert v == pytest.approx(float(m[k]), rel=1e-6, abs=1e-6), k
     for a, b in zip(enc_a.parameters(), enc_b.parameters()):
         assert torch.allclose(a, b, atol=1e-7)
+
+
+# ---- weak_checkpoint: product-of-experts with a frozen weak encoder ---------
+
+PRE = {"resize": None, "crop": None, "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]}
+
+
+def _embedding(seed):
+    from src.embeddings import EmbeddingNet
+    torch.manual_seed(seed)
+    return EmbeddingNet("resnet18", pretrained=False, train=True, disable_cuda=True, input_size=32,
+                        preprocess=PRE)
+
+
+def _snapshot(path, enc, **embedding):
+    """An encoder_step<N>.pt as pretrain.py writes it."""
+    torch.save({"encoder": enc.state_dict(), "input_size": 32,
+                "embedding": {"name": "resnet18", "arch": "resnet18", "preprocess": PRE, **embedding}}, path)
+    return str(path)
+
+
+def _batch(enc, b=4, seed=3):
+    torch.manual_seed(seed)
+    frames = torch.rand(b, 5, 3, 32, 32)
+    feats = enc.encode_preprocessed(frames.reshape(b * 5, 3, 32, 32)).reshape(b, 5, -1)
+    return frames, feats
+
+
+@pytest.mark.parametrize("lang_weight", [0.0, 1.0])
+def test_weak_alpha_zero_reproduces_the_plain_loss(tmp_path, lang_weight):
+    enc = _embedding(0)
+    path = _snapshot(tmp_path / "weak.pt", _embedding(1))
+    plain = _r3m(enc, lang_weight=lang_weight)
+    poe = _r3m(enc, lang_weight=lang_weight, weak_checkpoint=path, weak_alpha=0.0)
+    poe.load_state_dict(plain.state_dict())          # the same language head
+    poe.encode_text.model = copy.deepcopy(plain.encode_text.model)
+    frames, feats = _batch(enc)
+    text = ["a b", "", "c", "d e"]
+    outs = []
+    for loss in (plain, poe):
+        f = feats.detach().requires_grad_(True)
+        torch.manual_seed(7)
+        out, m = loss(AuxBatch(encoder=enc, clip_feats=f, clip_frames=frames, text=text))
+        out.backward()
+        outs.append((out.detach(), m, f.grad))
+    (a, ma, ga), (b, mb, gb) = outs
+    assert torch.equal(a, b) and torch.equal(ga, gb)
+    assert all(torch.equal(ma[k], mb[k]) for k in ma)
+    assert {"tcnloss_strong", "aligned_strong", "tcnloss_weak", "aligned_weak"} == set(mb) - set(ma)
+    assert torch.equal(mb["tcnloss_strong"], mb["tcnloss"])
+
+
+def test_no_gradient_reaches_the_weak_encoder(tmp_path):
+    enc = _embedding(0)
+    loss = _r3m(enc, lang_weight=0.0, weak_checkpoint=_snapshot(tmp_path / "weak.pt", _embedding(1)))
+    assert not any(p.requires_grad for p in loss.weak.parameters())
+    assert not [n for n, p in loss.named_parameters() if p.requires_grad]
+    frames, feats = _batch(enc)
+    out, m = loss(AuxBatch(encoder=enc, clip_feats=feats, clip_frames=frames))
+    out.backward()
+    assert all(p.grad is None for p in loss.weak.parameters())
+    assert sum(p.grad.abs().sum() for p in enc.parameters() if p.grad is not None) > 0
+    assert not torch.equal(m["tcnloss"], m["tcnloss_strong"])       # the weak logits count
+
+
+def test_both_encoders_use_the_same_negatives(tmp_path, monkeypatch):
+    # The weak encoder is the encoder itself (encoder in train mode: batch
+    # statistics, like the weak copy): equal logits, so equal losses only if
+    # the negatives are the same shuffles. And no extra random draws.
+    enc = _embedding(0)
+    loss = _r3m(enc, lang_weight=0.0, weak_checkpoint=_snapshot(tmp_path / "self.pt", enc))
+    plain = _r3m(enc, lang_weight=0.0)
+    frames, feats = _batch(enc)
+    draws = []
+    real = torch.randperm
+    monkeypatch.setattr(torch, "randperm", lambda *a, **k: draws.append(a) or real(*a, **k))
+    _, m = loss(AuxBatch(encoder=enc, clip_feats=feats, clip_frames=frames))
+    n_poe, draws[:] = len(draws), []
+    plain(AuxBatch(encoder=enc, clip_feats=feats, clip_frames=frames))
+    assert n_poe == len(draws) == 2 * 3
+    assert torch.allclose(m["tcnloss_weak"], m["tcnloss_strong"], atol=1e-6)
+    assert torch.equal(m["aligned_weak"], m["aligned_strong"])
+
+
+def test_centring_only_shifts_each_softmax():
+    # With an exact softmax (eps=0), adding alpha * weak centred or not gives
+    # the same loss; centred, every positive is the strong one unchanged.
+    torch.manual_seed(0)
+    mk = lambda: [(torch.randn(5), torch.randn(5), [torch.randn(5) for _ in range(3)]) for _ in range(2)]
+    strong, weak = mk(), mk()
+    centred = R3M._centred_sum(strong, weak, 0.7)
+    raw = [(sp + 0.7 * wp, so + 0.7 * wo, [s + 0.7 * w for s, w in zip(sn, wn)])
+           for (sp, so, sn), (wp, wo, wn) in zip(strong, weak)]
+    assert all(c[0] is s[0] for c, s in zip(centred, strong))
+    assert torch.allclose(R3M._tcn_loss(centred, 0.0)[0], R3M._tcn_loss(raw, 0.0)[0], atol=1e-6)
+    assert torch.equal(R3M._tcn_loss(centred, 0.0)[1], R3M._tcn_loss(raw, 0.0)[1])
+
+
+def test_weak_encoder_uses_batch_statistics_in_training_and_validation(tmp_path):
+    from src.embeddings import EmbeddingNet
+    path = _snapshot(tmp_path / "weak.pt", _embedding(1))
+    loss = _r3m(_embedding(0), lang_weight=0.0, weak_checkpoint=path)
+    # The snapshot as it ran when saved: train mode, batch statistics.
+    ref = EmbeddingNet("resnet18", pretrained=False, train=True, disable_cuda=True, input_size=32,
+                       preprocess=PRE, checkpoint=path).train()
+    stats = {n: b.clone() for n, b in loss.weak.named_buffers()}
+    x = torch.rand(10, 3, 32, 32)
+    with torch.no_grad():
+        expected = ref.encode_preprocessed(x)
+        for mode in (True, False, True):
+            loss.train(mode)
+            assert torch.allclose(loss.weak.encode_preprocessed(x), expected, atol=1e-5)
+    assert all(torch.equal(b, stats[n]) for n, b in loss.weak.named_buffers())
+    assert not loss.weak.embedding.training                         # not train mode beyond BatchNorm
+
+
+def test_weak_encoder_is_not_saved_and_resumes_from_its_file(tmp_path):
+    path = _snapshot(tmp_path / "weak.pt", _embedding(1))
+    loss = _r3m(_embedding(0), weak_checkpoint=path)
+    sd = loss.state_dict()
+    assert sd and not [k for k in sd if k.startswith("weak.")]
+    assert torch.equal(sd["lang_rew.pred.0.weight"], loss.lang_rew.pred[0].weight)
+    resumed = _r3m(_embedding(2), weak_checkpoint=path)
+    resumed.load_state_dict(sd)                                     # strict
+    assert all(torch.equal(a, b) for a, b in zip(resumed.weak.parameters(), loss.weak.parameters()))
+    del sd["lang_rew.pred.0.weight"]
+    with pytest.raises(RuntimeError, match="lang_rew.pred.0.weight"):
+        resumed.load_state_dict(sd)                                 # other keys stay required
+
+
+@pytest.mark.parametrize("embedding", [{"head": "linear", "head_dim": 64}, {"preprocess": None}])
+def test_a_weak_snapshot_built_differently_is_an_error(tmp_path, embedding):
+    path = _snapshot(tmp_path / "weak.pt", _embedding(1), **embedding)
+    with pytest.raises(ValueError, match="built differently"):
+        R3M(_embedding(0), lang_weight=0.0, weak_checkpoint=path)
+
+
+def test_weak_params_fail_at_validation(tmp_path):
+    with pytest.raises(ValueError, match="no such file"):
+        aux_loss_classes([{"name": "r3m", "weight": 1.0, "weak_checkpoint": str(tmp_path / "missing.pt")}])
+    (tmp_path / "w.pt").write_bytes(b"")
+    with pytest.raises(ValueError, match="tcn_weight=0"):
+        aux_loss_classes([{"name": "r3m", "weight": 1.0, "tcn_weight": 0.0,
+                           "weak_checkpoint": str(tmp_path / "w.pt")}])
+    with pytest.raises(ValueError, match="weak_alpha"):
+        aux_loss_classes([{"name": "r3m", "weight": 1.0, "weak_alpha": -1.0}])
+
+
+def test_weak_checkpoint_needs_the_frames(tmp_path):
+    enc = _embedding(0)
+    loss = _r3m(enc, lang_weight=0.0, weak_checkpoint=_snapshot(tmp_path / "weak.pt", _embedding(1)))
+    with pytest.raises(ValueError, match="clip_frames"):
+        loss(AuxBatch(encoder=enc, clip_feats=_batch(enc)[1]))
+
+
+def _clip_dataset(root, n_videos=6, length=12):
+    from torchvision.io import write_jpeg
+    rows = ["path,len,txt"]
+    g = torch.Generator().manual_seed(0)
+    for v in range(n_videos):
+        d = root / "frames" / f"v{v}"
+        d.mkdir(parents=True)
+        for i in range(1, length + 1):
+            img = (torch.rand(3, 32, 32, generator=g) * 255).to(torch.uint8)
+            write_jpeg(img, str(d / f"{i:06d}.jpg"), quality=95)
+        rows.append(f"frames/v{v},{length},")
+    (root / "manifest.csv").write_text("\n".join(rows) + "\n")
+    return root
+
+
+def test_pretrain_runs_and_resumes_with_a_weak_encoder(tmp_path):
+    import subprocess, sys
+    data = _clip_dataset(tmp_path / "data")
+    root = Path(CONFIG_DIR).parent
+
+    def run(run_dir, steps, *extra):
+        out = subprocess.run(
+            [sys.executable, "pretrain.py", "+experiment=r3m", "embedding=resnet18", "device=cpu",
+             "num_workers=0", f"hydra.run.dir={run_dir}", f"pretrain_data.root={data}",
+             "pretrain_data.train_manifest=manifest.csv", "pretrain_data.val_manifest=null",
+             "pretrain_data.image_size=32", "pretrain_data.frames_as_stored=false",
+             "objectives.0.lang_weight=0.0", "batch_size=4", f"train_steps={steps}",
+             "log_frequency=1", "eval_frequency=2", "save.keep_every=2", *extra],
+            capture_output=True, text=True, cwd=root, timeout=900)
+        assert out.returncode == 0, out.stderr[-3000:]
+        return out.stdout
+
+    run(tmp_path / "weak", 2)
+    snapshot = tmp_path / "weak" / "encoder_step0000002.pt"
+    weak = [f"+objectives.0.weak_checkpoint={snapshot}", "+objectives.0.weak_alpha=1.0"]
+    out = run(tmp_path / "poe", 2, *weak)
+    assert "aligned_weak" in out and "tcnloss_strong" in out
+    ckpt = torch.load(tmp_path / "poe" / "checkpoint.pt", weights_only=False)
+    assert not [k for k in ckpt["objectives"]["r3m"] if k.startswith("weak.")]
+    assert not [k for k in torch.load(tmp_path / "poe" / "encoder_step0000002.pt")["encoder"]
+                if "weak" in k]
+    out = run(tmp_path / "poe", 4, weak[0], "+objectives.0.weak_alpha=0.5")
+    assert "at step 2" in out and "'r3m.weak_alpha': (1.0, 0.5)" in out

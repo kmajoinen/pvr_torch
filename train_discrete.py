@@ -54,6 +54,7 @@ from omegaconf import DictConfig, OmegaConf
 from src.encoder_config import (
     embedding_kwargs,
     encoder_settings,
+    reject_unsupported,
     resolve_buffer_obs,
     warn_unused_encoder_overrides,
 )
@@ -102,6 +103,7 @@ def main(cfg: DictConfig) -> None:
     a = cfg.algo
     if a.name not in AGENTS:
         raise ValueError(f"train_discrete.py: algo={a.name!r}; expected one of {sorted(AGENTS)}")
+    reject_unsupported(cfg, "train_discrete.py")
     enc = encoder_settings(cfg, valid_grads=("none", "critic"))
     if enc.strong_name is not None:
         raise ValueError("augmentation.strong isn't supported by train_discrete.py")

@@ -43,7 +43,7 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 from src.encoder_config import (check_head_is_trained, embedding_kwargs, encoder_settings,
-                                warn_unused_encoder_overrides)
+                                reject_unsupported, warn_unused_encoder_overrides)
 from src.losses import aux_grad_views, build_aux_losses, clip_encoder_grads, encoder_param_groups, total_aux_loss
 from src.models import ContinuousPolicyNet
 from src.views import CollapseMonitor, encode_views
@@ -115,6 +115,7 @@ def main(cfg: DictConfig) -> None:
 
     # ── Encoder / augmentation settings ───────────────────────────────────────
     # Validated before the dataset or encoder is loaded (src/encoder_config.py).
+    reject_unsupported(cfg, "train_bc.py")
     enc = encoder_settings(cfg, valid_grads=('none', 'policy'))
     warn_unused_encoder_overrides(enc)
     emb_kwargs = embedding_kwargs(cfg)

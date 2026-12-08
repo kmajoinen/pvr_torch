@@ -209,6 +209,7 @@ statistics don't move, unless `encoder.bn=adapt`.
 | `reconstruction` | clean frames | a decoder rebuilds the frame from the features (SAC-AE). `grad: false` detaches them: only the decoder learns, a probe of what the features keep | yes |
 | `moco` | 2 views | contrastive on replay frames with a momentum encoder, as in CURL. Needs an augmentation at `stage: aux` or `both`, or the views would be identical. Rejected with `encoder.bn=adapt` | yes |
 | `mae` | 1 view | masked-patch reconstruction; only a whole `vit_*` encoder | yes |
+| `poe_moco` | 2 views | two-stream encoders only: `moco` on the trainable stream, as a product of experts with a weak expert on the frozen one | yes |
 
 `supervised`, `r3m` and `vip` are rejected: they need class labels or video
 clips, and replay buffers and BC datasets have neither. For `moco` and `mae`,
@@ -238,6 +239,35 @@ python train_sac.py embedding=custom_checkpoint embedding.name=my_mae embedding.
 Each loss adds cost per update: `moco` two encoder passes, `mae` a masked pass
 and its decoder, `ema_consistency` one target pass. These RL uses are new:
 they're tested and smoke-run, but none has been through a full training run.
+
+### Two streams
+
+`embedding.two_stream` (`src/two_stream.py`) gives the agent `[θ_0(o),
+θ_ft(o)]`: the pretrained encoder, frozen, and a copy that trains. The
+routing above applies to θ_ft only:
+```
+encode(o):    shared trunk (frozen, once) -> each trained module: frozen copy | trainable copy
+              -> [θ_0 features, θ_ft features]               (2 x the usual width)
+critic loss   -> θ_ft's half -> trainable copies             (θ_0's half: no gradient)
+poe_moco      strong: head(θ_ft half)  -> trainable copies + head
+              weak:   weak_head(θ_0 half, detached) -> weak_head only
+              keys:   momentum copy of the trainable modules (no gradient)
+```
+- With `encoder.trainable` a module list, only those modules have two
+  copies; the network up to the first one is shared, and one encode runs it
+  once: the first trained module doubles the batch (θ_0's rows, then
+  θ_ft's), and later ones apply each copy to its half. Exact because the
+  RL encoder is in `eval()` (BatchNorm on running statistics; `bn=adapt`
+  is rejected), and checked at startup. `encoder.trainable=all` uses two
+  whole networks instead.
+- `encoder.lr`, `grad_clip`, `l2sp` and the drift metric see θ_ft's
+  parameters only (they count parameters that train). `poe_moco`'s two
+  heads are separate optimizer groups at `encoder.aux_lr`.
+- The concatenation doubles the width of the actor's and critic's input,
+  which only their first layer sees: DrQ-v2's (and `algo=drqv2_xqc`'s)
+  trunk compresses it to `algo.feature_dim`; `train_xqc.py`'s networks
+  take it straight into their first MLP layer, after their input
+  normalisation.
 
 ## 4. Adding a dataset
 

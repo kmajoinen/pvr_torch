@@ -19,7 +19,8 @@ import torch.optim as optim
 from omegaconf import OmegaConf
 
 from src.encoder_config import check_head_is_trained
-from src.losses import aux_grad_views, build_aux_losses, clip_encoder_grads, encoder_param_groups
+from src.losses import (aux_grad_views, backbone_parameters, build_aux_losses, clip_encoder_grads,
+                        encoder_param_groups)
 
 
 # ------------------------------------------------------------------------------
@@ -44,7 +45,7 @@ def build_encoder_stack(cfg, enc, emb_kwargs, device, pixels_in_buffer: bool,
         return EncoderStack(None, None, None, pixels_in_buffer, buffer_reason, "none", None)
 
     from src.augmentations import build_augmentation
-    from src.embeddings import EmbeddingNet
+    from src.two_stream import build_embedding_net
 
     # Only ever non-None on the pixel path (resolve_buffer_obs guarantees
     # augmentation => pixels), so this banner means it really runs.
@@ -65,8 +66,11 @@ def build_encoder_stack(cfg, enc, emb_kwargs, device, pixels_in_buffer: bool,
             "  (on top of the task view; critic loss only)"
         )
 
-    net = EmbeddingNet(
-        emb_name,
+    # embedding.two_stream: a TwoStreamEncoder around it (src/two_stream.py),
+    # which needs to know which modules train.
+    net = build_embedding_net(
+        cfg, enc.trainable if enc.trains else "none",
+        embedding_name=emb_name,
         pretrained=bool(cfg.embedding.get("pretrained", True)),   # false: random weights (a control)
         train=enc.trains,
         disable_cuda=(str(device) == "cpu"),
@@ -223,12 +227,16 @@ class EncoderOptim:
             # GPU copy would double the encoder's memory (l2sp keeps its own
             # anchor). Backbone only: a trainable head's drift from its random
             # init would dominate the metric and make it incomparable across
-            # routings.
+            # routings. A two-stream encoder: its trainable stream
+            # (backbone_parameters), not the frozen and momentum copies.
             self.theta0 = {
-                n: p.detach().cpu().clone() for n, p in net.embedding.named_parameters()
+                n: p.detach().cpu().clone() for n, p in backbone_parameters(net)
             }
             print(f"Encoder trains: grads={enc.grads}  aux={enc.aux_names}  lr={cfg.encoder.lr}")
         self.aux_grad_clean, self.aux_grad_aug = aux_grad_views(self.aux_terms)
+        # Replay sample ids (episode, step) for losses that mask negatives
+        # from the same stretch of an episode (moco/poe_moco neg_window).
+        self.needs_sample_ids = any(getattr(t.loss, "needs_sample_ids", False) for t in self.aux_terms)
 
     def zero_grad(self) -> None:
         self.optimizer.zero_grad(set_to_none=True)
@@ -262,13 +270,20 @@ class EncoderOptim:
             return float(
                 sum(
                     ((p.detach().cpu() - self.theta0[n]) ** 2).sum()
-                    for n, p in self.net.embedding.named_parameters()
+                    for n, p in backbone_parameters(self.net)
                 ).sqrt()
             )
 
 
+def collapse_feats(net, feats: torch.Tensor) -> torch.Tensor:
+    """The features CollapseMonitor tracks: a two-stream encoder's
+    trainable half (the frozen half would dilute embedding_std)."""
+    sl = getattr(net, "trainable_slice", None)
+    return feats if sl is None else feats[:, sl]
+
+
 def encode_replay_batch(E: Encoding, stack: EncoderStack, enc, eo: "EncoderOptim",
-                        b_obs, b_next_obs, task_grad: bool):
+                        b_obs, b_next_obs, task_grad: bool, sample_ids=None):
     """Pixel path: one augmentation draw per update, routed by
     augmentation.stage (src/views.py). Returns (views, next_feats,
     feats_strong):
@@ -279,6 +294,8 @@ def encode_replay_batch(E: Encoding, stack: EncoderStack, enc, eo: "EncoderOptim
                     target encoder: the live encoder under no_grad
       feats_strong  augmentation.strong on top of the task view (critic loss
                     only), or None
+    sample_ids: the batch's (episode, step) ids from rb.sample(with_ids=True),
+    passed on to the aux losses (views.aux.sample_ids) when one needs them.
     """
     from src.views import encode_views
     views = encode_views(
@@ -296,6 +313,10 @@ def encode_replay_batch(E: Encoding, stack: EncoderStack, enc, eo: "EncoderOptim
         views_aug=enc.views_aug,
         autocast=E._autocast,
     )
+    if eo.needs_sample_ids:
+        if sample_ids is None:
+            raise ValueError("an aux loss needs replay sample ids: rb.sample(..., with_ids=True)")
+        views.aux.sample_ids = sample_ids
     x_next = E.preprocess(b_next_obs)
     if enc.task_aug:
         x_next = E.augment(x_next)
@@ -389,6 +410,8 @@ def embedding_tag(cfg, net) -> str:
         tag += f"-{cfg.embedding.head}"
     if net is not None and net.frame_stack > 1:
         tag += f"-fs{net.frame_stack}{net.frame_fusion}"
+    if cfg.embedding.get("two_stream", False):
+        tag += "-2s"
     return tag
 
 
@@ -450,12 +473,20 @@ def encoder_record(cfg, net) -> dict:
     """An encoder as saved: weights plus how it was built, so a reload with a
     different layer/head/preprocess/frame size is flagged
     (EmbeddingNet._load_checkpoint). Used as best_encoder.pt, and merged
-    into final_checkpoint.pt."""
-    return {
-        "encoder": net.state_dict(),
+    into final_checkpoint.pt. A two-stream encoder saves its trainable
+    stream (theta_ft) as a plain encoder, which loads as
+    embedding=custom_checkpoint; theta_0 is rebuilt from `embedding`
+    (reload both with ++embedding.two_stream=true
+    ++embedding.second_checkpoint=<this file>)."""
+    two_stream = hasattr(net, "trainable_state_dict")
+    record = {
+        "encoder": net.trainable_state_dict() if two_stream else net.state_dict(),
         "embedding": OmegaConf.to_container(cfg.embedding, resolve=True),
         "input_size": net.input_size,
     }
+    if two_stream:
+        record["two_stream"] = True
+    return record
 
 
 def buffer_options(algo_cfg, pixels_in_buffer: bool) -> dict:

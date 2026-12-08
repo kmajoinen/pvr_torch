@@ -380,3 +380,33 @@ def test_moco_splits_the_batch_only_in_train_mode(train, passes):
     x = _obs(n=8)
     term.loss(AuxBatch(encoder=enc, views=[x, x]))
     assert len(calls) == passes and sum(calls) == 8
+
+
+@pytest.mark.parametrize("window, shift, masked", [(0, 0, 1), (0, 1, 0), (1, 1, 1), (None, 0, None)])
+def test_moco_neg_window_leaves_a_samples_neighbours_out_of_its_negatives(window, shift, masked):
+    import torch.nn as nn
+    from src.losses import AuxBatch, MoCo
+
+    class Enc(nn.Module):
+        out_size = 6
+
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(12, 6)
+
+        def encode_preprocessed(self, x):
+            return self.lin(x.flatten(1))
+
+    torch.manual_seed(0)
+    enc = Enc()
+    loss = MoCo(enc, dim=4, queue_size=16, neg_window=window)
+    assert loss.needs_sample_ids == (window is not None)
+    ids = torch.tensor([[0, 3], [0, 9], [1, 3], [2, 0]])
+    views = [torch.rand(4, 3, 2, 2), torch.rand(4, 3, 2, 2)]
+    loss(AuxBatch(encoder=enc, views=views, sample_ids=ids))                 # enqueues these samples
+    later = ids + torch.tensor([0, shift])
+    _, m = loss(AuxBatch(encoder=enc, views=views, sample_ids=later))
+    if masked is None:
+        assert "masked_frac" not in m and "queue_ids" not in loss.state_dict()
+    else:
+        assert float(m["masked_frac"]) == pytest.approx(masked / 16)        # each query: its own column

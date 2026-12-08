@@ -138,6 +138,7 @@ from src.rl.common import (
     buffer_options,
     buffer_status,
     build_encoder_stack,
+    collapse_feats,
     encode_replay_batch,
     encoder_log,
     encoder_record,
@@ -382,8 +383,8 @@ def main(cfg: DictConfig) -> None:
             continue
 
         # ---- sample + featurize -----------------------------------------------
-        b_obs, b_next_obs, b_actions, b_rewards, b_discounts = rb.sample(
-            cfg.algo.batch_size
+        b_obs, b_next_obs, b_actions, b_rewards, b_discounts, *ids = rb.sample(
+            cfg.algo.batch_size, with_ids=eo.needs_sample_ids
         )
 
         route_critic = routing in ("critic", "both")
@@ -398,13 +399,15 @@ def main(cfg: DictConfig) -> None:
         feats_strong = None
         if pixels_in_buffer:
             views, next_feats, feats_strong = encode_replay_batch(
-                E, stack, enc, eo, b_obs, b_next_obs, task_grad=route_critic
+                E, stack, enc, eo, b_obs, b_next_obs, task_grad=route_critic,
+                sample_ids=ids[0] if ids else None,
             )
             feats = views.feats_task
             # Every log step (each measurement is a GPU sync); the baseline is
             # set after CollapseMonitor's warmup, counted in updates.
             if encoder_trains and global_step % cfg.algo.log_frequency == 0:
-                collapse.update(feats, step=global_step - cfg.algo.learning_starts,
+                collapse.update(collapse_feats(embedding_net, feats),
+                                step=global_step - cfg.algo.learning_starts,
                                 where=f"step {global_step:,}")
         else:
             feats, next_feats = b_obs, b_next_obs

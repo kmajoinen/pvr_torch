@@ -1320,7 +1320,9 @@ class EmbeddingNet(nn.Module):
                 out = out.transpose(0, 1)
         if self._head_per_frame:
             return out
-        return fuse_frames(out, n, self.frame_stack, self.frame_fusion)
+        # Samples from the rows, not the input: a two-stream encoder
+        # (src/two_stream.py) doubles the batch partway through.
+        return fuse_frames(out, out.shape[0] // self.frame_stack, self.frame_stack, self.frame_fusion)
 
     def _head_output(self, raw, batch):
         """_raw_output() of `batch` samples -> the head's output, one row per
@@ -1328,7 +1330,8 @@ class EmbeddingNet(nn.Module):
         out = self.head(raw)
         if self._head_per_frame:
             from src.truncation import fuse_frames
-            out = fuse_frames(out, batch, self.frame_stack, self.frame_fusion)
+            # From the rows (= batch * frame_stack, or twice that in a two-stream encoder).
+            out = fuse_frames(out, out.shape[0] // self.frame_stack, self.frame_stack, self.frame_fusion)
         return out
 
     def encode_preprocessed(self, observation):
@@ -1355,7 +1358,7 @@ class EmbeddingNet(nn.Module):
             )
         return out
 
-    def _load_checkpoint(self, path):
+    def _load_checkpoint(self, path, strict_build: bool = False):
         """Two formats:
           - saved by this repo (EmbeddingNet.state_dict(), e.g. best_encoder.pt,
             or final_checkpoint.pt's 'encoder'): keys embedding.* and head.*.
@@ -1370,11 +1373,14 @@ class EmbeddingNet(nn.Module):
         they were built with. A layer, head or preprocess that differs from
         the current one gives a different representation from the same
         weights, without any key mismatch (an avgpool head has no weights; a
-        preprocess change never touches them), so that's warned about.
+        preprocess change never touches them), so that's warned about --
+        or, with strict_build (a second copy that must encode the same input:
+        r3m's weak_checkpoint, embedding.second_checkpoint), an error,
+        raised before any weights load.
         """
         sd, record = _read_checkpoint(path, trust=self.trust_checkpoint)
         if record['embedding'] is not None:
-            self._warn_on_build_differences(path, record)
+            self._warn_on_build_differences(path, record, strict=strict_build)
         if any(k.startswith('embedding.') for k in sd):
             missing, unexpected = self.load_state_dict(sd, strict=False)
             missing = [k for k in missing if not k.endswith('num_batches_tracked')]
@@ -1400,7 +1406,7 @@ class EmbeddingNet(nn.Module):
                   if not k.startswith(('decoder_', 'mask_token', 'head.', 'fc_norm.'))}
         _load_custom_state_dict(self.embedding, sd, self.embedding_name, strict=True)
 
-    def _warn_on_build_differences(self, path, record):
+    def _warn_on_build_differences(self, path, record, strict: bool = False):
         from src.truncation import DEFAULT_HEAD_DIM, TRAINABLE_HEADS
         meta = record['embedding']
         layer = meta.get('layer')
@@ -1431,6 +1437,8 @@ class EmbeddingNet(nn.Module):
                 and record['input_size'] != self.input_size):
             diffs.append(f"frame size (the pipeline doesn't resize): saved "
                          f"{record['input_size']}, now {self.input_size}")
+        if diffs and strict:
+            raise ValueError(f"{path!r} was built differently from this encoder: " + "; ".join(diffs))
         self.build_warnings = diffs
         if diffs:
             print(f"[embeddings] Warning: {path!r} was built differently from this "

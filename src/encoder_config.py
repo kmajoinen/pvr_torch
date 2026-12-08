@@ -97,6 +97,56 @@ def check_head_is_trained(net, trains: bool, trainable="all") -> None:
             "with this head (e.g. a pretrain.py VIP snapshot), or let the head train.")
 
 
+# Aux losses that work on a two-stream encoder (src/two_stream.py).
+TWO_STREAM_AUX = ("poe_moco", "l2sp")
+
+
+def check_two_stream(cfg, aux_specs, trains: bool, bn_adapt: bool) -> None:
+    """embedding.two_stream / second_checkpoint against the rest of the
+    config, before anything loads."""
+    names = [s["name"] for s in aux_specs]
+    emb = cfg.embedding
+    two = emb.get("name") is not None and bool(emb.get("two_stream", False))
+    if not two:
+        if "poe_moco" in names:
+            raise ValueError("encoder.aux poe_moco needs two streams: set ++embedding.two_stream=true")
+        if emb.get("second_checkpoint") is not None:
+            raise ValueError("embedding.second_checkpoint is the second stream of embedding.two_stream=true")
+        return
+    if bn_adapt:
+        raise ValueError("embedding.two_stream with encoder.bn=adapt: the frozen stream's BatchNorm statistics "
+                         "must not move (and poe_moco's key copy's wouldn't follow). Use encoder.bn=frozen.")
+    if "moco" in names:
+        raise ValueError("encoder.aux moco with embedding.two_stream: it would project both streams together. "
+                         "Use poe_moco (alpha=0 for plain MoCo on the trainable stream).")
+    other = [n for n in names if n not in TWO_STREAM_AUX]
+    if other:
+        raise ValueError(f"encoder.aux {other} not supported with embedding.two_stream yet "
+                         f"(supported: {', '.join(TWO_STREAM_AUX)})")
+    second = emb.get("second_checkpoint")
+    if not trains and second is None and not emb.get("allow_identical_streams", False):
+        raise ValueError("embedding.two_stream with a frozen encoder and no embedding.second_checkpoint: both "
+                         "streams would be the same encoder (++embedding.allow_identical_streams=true for "
+                         "that control on purpose)")
+    if second is not None:
+        from src.two_stream import second_checkpoint_path
+        second_checkpoint_path(cfg)          # fails now if the file is missing
+
+
+def reject_unsupported(cfg, script: str) -> None:
+    """Options only train_sac.py, train_drqv2.py and train_xqc.py serve:
+    embedding.two_stream, and aux losses' neg_window (it needs replay
+    sample ids), rejected at startup instead of at the first update."""
+    supported = "train_sac.py, train_drqv2.py and train_xqc.py support it"
+    if cfg.get("embedding") is not None and cfg.embedding.get("two_stream", False):
+        raise ValueError(f"embedding.two_stream isn't supported in {script} ({supported})")
+    windowed = [s.get("name") for s in (_plain(cfg.encoder.get("aux")) or [])
+                if isinstance(s, dict) and s.get("neg_window") is not None]
+    if windowed:
+        raise ValueError(f"encoder.aux {windowed} with neg_window isn't supported in {script}: it needs replay "
+                         f"sample ids ({supported})")
+
+
 def encoder_settings(cfg, valid_grads: Tuple[str, ...]) -> EncoderSettings:
     if "finetune" in cfg:
         raise ValueError(_REMOVED_FINETUNE)
@@ -261,6 +311,8 @@ def encoder_settings(cfg, valid_grads: Tuple[str, ...]) -> EncoderSettings:
             "one. Set encoder.grads, or add an aux loss that trains the encoder (e.g. "
             "aug_consistency, reconstruction, moco, mae)."
         )
+
+    check_two_stream(cfg, aux_specs, trains, bn_adapt)
 
     return EncoderSettings(
         has_embedding, grads, aux_specs, trains, trainable, aug_name, aug_stage,

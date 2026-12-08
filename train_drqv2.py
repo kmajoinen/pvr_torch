@@ -82,6 +82,7 @@ from src.rl.common import (
     buffer_options,
     buffer_status,
     build_encoder_stack,
+    collapse_feats,
     encode_replay_batch,
     encoder_log,
     encoder_record,
@@ -321,7 +322,8 @@ def main(cfg: DictConfig) -> None:
             continue
 
         # ---- sample + featurize -----------------------------------------------
-        b_obs, b_next_obs, b_actions, b_rewards, b_discounts = rb.sample(a.batch_size)
+        b_obs, b_next_obs, b_actions, b_rewards, b_discounts, *ids = rb.sample(
+            a.batch_size, with_ids=eo.needs_sample_ids)
         if reward_norm is not None:
             b_rewards = reward_norm.normalize(b_rewards)
 
@@ -334,12 +336,14 @@ def main(cfg: DictConfig) -> None:
         feats_strong = None
         if pixels_in_buffer:
             views, next_feats, feats_strong = encode_replay_batch(
-                E, stack, enc, eo, b_obs, b_next_obs, task_grad=route_critic
+                E, stack, enc, eo, b_obs, b_next_obs, task_grad=route_critic,
+                sample_ids=ids[0] if ids else None,
             )
             feats = views.feats_task
             if encoder_trains and global_step % a.log_frequency == 0:
                 # Counted in updates, like train_sac.py (one per step there).
-                collapse.update(feats, step=(global_step - a.learning_starts) // a.update_every_steps,
+                collapse.update(collapse_feats(embedding_net, feats),
+                                step=(global_step - a.learning_starts) // a.update_every_steps,
                                 where=f"step {global_step:,}")
         else:
             feats, next_feats = b_obs, b_next_obs
