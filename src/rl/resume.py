@@ -61,7 +61,7 @@ Stopping and continuing
                  #SBATCH --signal=USR1@600 reaches the step's python
                  directly; python started in the background of the batch
                  script needs --signal=B:USR1@600 and a trap that forwards it
-                 (see RUNNING_EXPERIMENTS.md).
+                 (see docs/RUNNING_EXPERIMENTS.md).
   one job per run  A job that finds the run marked running by another Slurm
                  job still in the queue (squeue) exits without touching it.
 

@@ -49,7 +49,7 @@ applies to `train_drqv2.py` as well.
 
 | builder     | function       | notes |
 |-------------|----------------|-------|
-| `dmc`       | `_make_dmc`    | dm_control via shimmy; renders pixels at `cfg.env.image_size` via dm_control's own `render_kwargs` (height/width/camera_id) |
+| `dmc`       | `_make_dmc`    | dm_control via shimmy; renders pixels at `cfg.env.image_size` via dm_control's own `render_kwargs` (height/width/camera_id; the camera is `cfg.env.camera_id`, default 0) |
 | `carracing` | `_make_carracing` | Gymnasium's `CarRacing-v3`, native pixel obs |
 | `gym`       | `_make_gym`    | generic pixel builder for envs with no native pixel obs and no dm_control-style render_kwargs (Adroit, FrankaKitchen) — `AddRenderObservation` at the env's default camera and native resolution (480×480 for Adroit), then resized to `image_size` before the replay buffer |
 | `frames`    | `_make_frames` | envs whose observations already are first-person frames (MiniWorld, ViZDoom, Craftium): MiniWorld and Craftium render at `image_size`, ViZDoom at its scenario's resolution (320×240), resized (squashed) to `image_size` |
@@ -131,8 +131,10 @@ Only `configs/env/*.yaml` files that have a `builder:` field work with
     follows the aspect ratio, so a square render would narrow it from ~75 to
     60 degrees. Renders with OpenGL through pyglet: needs `libGLU` and, without
     a display, `libEGL` (apt `libglu1-mesa libegl1`; on Triton, conda-forge's
-    `libglu` in the conda env; on Roihu, check `ldconfig -p | grep libGLU` on a
-    compute node first). Without `DISPLAY`, or with `PYOPENGL_PLATFORM=egl`,
+    `libglu` in the conda env; on Roihu, the nodes have it but
+    `python-pytorch`'s Apptainer container doesn't: `run/roihu/bench_miniworld.sh`
+    uses a copy in `/projappl/project_2019621/pvr/syslibs`, passed in with
+    `APPTAINERENV_LD_LIBRARY_PATH`). Without `DISPLAY`, or with `PYOPENGL_PLATFORM=egl`,
     it switches pyglet to headless EGL itself; miniworld's own switch comes
     too late to work. Run scripts should `export PYOPENGL_PLATFORM=egl`, since
     sbatch passes on a `DISPLAY` from an X-forwarded login.
@@ -188,6 +190,51 @@ without a fix one env would render through the other's context: wrong
 frames, no error. The `gym` builder makes each env's own context current
 before every render (`_OwnGLContext`, `src/sac_utils.py`;
 `tests/test_env_seeding.py` checks it). dm_control does this itself.
+
+**Cameras.** Every pixel env renders from one camera, set in its config:
+
+| env | camera option | choices |
+|---|---|---|
+| dm_control | `env.camera_id` (default 0) | index or name; cheetah and walker: `0`/`side`, `1`/`back`; `-1` is the free camera |
+| Meta-World | `env.kwargs.camera_name` (default `corner`) | `topview`, `corner`, `corner2`, `corner3`, `behindGripper`, `gripperPOV`; the corner cameras need `env.rotate_180=true`, `behindGripper` `false` |
+| Shadow Hand | `env.kwargs.default_camera_config` | a free camera: `distance`, `azimuth`, `elevation`, `lookat` (tuned per task, see above) |
+| Adroit | none | the env passes its own `default_camera_config` to MuJoCo, so passing one raises "multiple values"; changing the view needs a wrapper that edits `env.unwrapped.mujoco_renderer` after creation. Its model has two named cameras, `fixed` and `vil_camera` |
+| navigation (`frames`) | none | first-person views only |
+
+A changed camera changes what the encoder sees, so runs with different
+cameras aren't comparable; put the camera in `env.name` (e.g.
+`env.name=dmc_cheetah_back`), since runs are logged under it.
+
+**Multiple views (not built yet).** Every builder returns one frame per step.
+What a multi-view setup would take:
+- **Rendering.** `mujoco.Renderer(model, h, w)` draws the env's current
+  `data` from any camera: `update_scene(data, camera=...)` takes a name, an
+  index or a free `mujoco.MjvCamera` (lookat, distance, azimuth, elevation).
+  Checked on Adroit door at 84 px with `fixed`, `vil_camera` and a free
+  camera. dm_control does the same with `physics.render(camera_id=k)`. A
+  wrapper would render each view after every step. The extra renderers have
+  GL contexts of their own, which the two-envs-in-one-process check above
+  (`_OwnGLContext`, `tests/test_env_seeding.py`) would have to cover.
+- **Observation layout.** Views side by side in the channel axis, (H, W,
+  3·V), as frame stacks are, so the replay buffer, frozen-feature path and
+  `EmbeddingNet` need no new layout. Per-frame encoding (`frame_fusion:
+  concat`) then encodes each view and concatenates the features. With frame
+  stacks too, a step holds V × k frames: V × k encoder passes per step, and a
+  pixel buffer V times the size.
+- **Augmentation.** `random_shift` and the other augmentations apply one
+  draw to the whole channel stack (the same shift for every frame), which is
+  right for a frame stack. Whether views should share a shift or get their
+  own is an open choice; their own would need the per-frame split to know
+  about views.
+- **Encoder choices.** One shared encoder for all views (as above), one per
+  view, or a fused multi-view encoder. Objectives that use the views
+  against each other (multi-view time-contrastive learning as in TCN; view
+  consistency) would be auxiliary losses or pretraining objectives
+  (`src/losses.py`).
+- **Pretraining data.** `src/data/prepare_rlds.py --camera all` already
+  stores every camera of an Open X-Embodiment dataset, one clip per camera per
+  episode, with a `camera` column in the manifest. Pairing views of the same
+  moment would match clips by `episode` and frame index.
 
 **Evaluation** (`train_sac.py`, `train_drqv2.py`, `train_xqc.py`, `train_discrete.py`)
 runs `algo.n_episodes_test` episodes from fixed reset seeds, drawn from the run's

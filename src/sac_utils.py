@@ -419,14 +419,17 @@ def _wrap(env, wrappers):
     return env
 
 
-def _make_dmc(env_id: str, image_size: int, action_repeat: int = 1, wrappers=(), **env_kwargs):
+def _make_dmc(env_id: str, image_size: int, action_repeat: int = 1, wrappers=(), camera_id=0, **env_kwargs):
+    """camera_id (cfg.env.camera_id): the dm_control camera the frames come
+    from, by index or name (cheetah and walker: 0 = "side", 1 = "back"; -1
+    is the free camera)."""
     from gymnasium.wrappers import AddRenderObservation
 
     _register_env_ids(env_id)
     env = _wrap(gym.make(
         env_id,
         render_mode="rgb_array",
-        render_kwargs=dict(height=image_size, width=image_size, camera_id=0),
+        render_kwargs=dict(height=image_size, width=image_size, camera_id=camera_id),
         **env_kwargs,
     ), wrappers)
     return AddRenderObservation(_repeat(env, action_repeat), render_only=True)
@@ -561,12 +564,16 @@ def make_env(cfg: DictConfig, embedding_net=None, wrap_encoder: bool = True):
         raise ValueError(
             "Craftium's movement per action depends on wall-clock frame time (Luanti has no fixed "
             "time step): results change with encoder speed and hardware, and within a run between "
-            "fast (warm-up, evaluation) and slow (training) steps. See RUNNING_EXPERIMENTS.md "
+            "fast (warm-up, evaluation) and slow (training) steps. See docs/RUNNING_EXPERIMENTS.md "
             "(Environments, craftium_pixels.yaml); env.allow_wallclock_dynamics=true runs it anyway.")
+    # Builder options outside env.kwargs: the camera of a dm_control env
+    # (env.camera_id; 0 when the config has none, as before the option existed).
+    builder_kw = {"camera_id": cfg.env.get("camera_id", 0)} if cfg.env.builder == "dmc" else {}
     env = ENV_BUILDERS[cfg.env.builder](
         cfg.env.id, cfg.env.get("image_size", 84),
         action_repeat=int(cfg.algo.get("action_repeat", 1)),
         wrappers=list(cfg.env.get("wrappers") or ()),
+        **builder_kw,
         **env_kwargs(cfg),
     )
     if cfg.env.get("rotate_180", False):

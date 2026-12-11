@@ -94,3 +94,20 @@ def test_each_mujoco_env_renders_through_its_own_gl_context(name, overrides):
         a.reset(seed=3)
         b.reset(seed=4)
         a.step(a.action_space.sample())
+
+
+def test_dmc_camera_id_defaults_to_the_side_camera_and_can_be_changed():
+    """env.camera_id picks the dm_control camera (index or name). Configs
+    without the key render from camera 0, as before the option existed. The
+    frames are compared approximately: OSMesa isn't bit-reproducible."""
+    default = _env("dm_control_pixels", "env.image_size=64")
+    assert default.unwrapped.render_kwargs["camera_id"] == 0
+    old = _env("dm_control_pixels", "env.image_size=64", "~env.camera_id")      # a config without the key
+    assert old.unwrapped.render_kwargs["camera_id"] == 0
+    back = _env("dm_control_pixels", "env.image_size=64", "env.camera_id=back")
+    assert back.unwrapped.render_kwargs["camera_id"] == "back"
+    side, same, other = (e.reset(seed=0)[0].astype(float) for e in (default, old, back))
+    assert np.abs(side - same).mean() < 2.0
+    assert np.abs(side - other).mean() > 10.0
+    for e in (default, old, back):
+        e.close()

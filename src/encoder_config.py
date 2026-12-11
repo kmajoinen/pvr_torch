@@ -36,7 +36,7 @@ _REMOVED_FINETUNE = (
     "  finetune.encoder_lr / encoder_betas / grad_clip -> encoder.lr / betas / grad_clip\n"
     "  finetune.aux_loss=l2sp, aux_weight=w -> 'encoder.aux=[{name:l2sp,weight:w}]'\n"
     "  slow-frozen (pixels in buffer, nothing trains) -> buffer_obs=pixels\n"
-    "See RUNNING_EXPERIMENTS.md, 'Encoder training and augmentation'."
+    "See docs/RUNNING_EXPERIMENTS.md, 'Encoder training and augmentation'."
 )
 
 

@@ -21,7 +21,7 @@ benchmarks. The original README is in the git history.
 ```bash
 conda env create -f environment.yml        # or: pip install -r requirements.txt
 conda activate pvr_torch
-python train_example.py                    # ~40 min on a laptop CPU
+python train_example.py                    # ~45 min on a laptop CPU
 ```
 
 `train_example.py` is a commented tour of the repository in one file:
@@ -123,10 +123,10 @@ python pretrain.py +experiment=r3m pretrain_data=auto pretrain_data.root=/path/t
 
 | file | read it for |
 |---|---|
-| `GUIDE.md` | the shape of the repo, running things, adding datasets, augmentations, losses and encoders |
-| `RUNNING_EXPERIMENTS.md` | every script, environment, encoder and option in detail |
-| `CAPABILITIES.md` | what pretraining can do today, with status labels |
-| `DATASETS.md` | preparing and checking pretraining data |
+| [`docs/GUIDE.md`](docs/GUIDE.md) | the shape of the repo, running things, adding datasets, augmentations, losses and encoders |
+| [`docs/RUNNING_EXPERIMENTS.md`](docs/RUNNING_EXPERIMENTS.md) | every script, environment, encoder and option in detail |
+| [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) | what pretraining can do today, with status labels |
+| [`docs/DATASETS.md`](docs/DATASETS.md) | preparing and checking pretraining data |
 
 ## Tests
 

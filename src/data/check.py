@@ -1,6 +1,6 @@
 """
 Checks a pretraining dataset against the formats pretrain.py reads
-(DATASETS.md), reports what's wrong, and prints a pretrain_data config for
+(docs/DATASETS.md), reports what's wrong, and prints a pretrain_data config for
 what it found.
 
     python -m src.data.check /path/to/data                  # find and check every layout under it
@@ -363,7 +363,7 @@ def _webdataset(root: str, files: List[str]) -> Optional[str]:
     import re
     if any(re.search(r"\d{4,}\.tar$", f) for f in files):
         return ("numbered .tar files, probably WebDataset shards (e.g. imagenet-1k-wds): not read directly; "
-                "no converter yet (DATASETS.md section 5)")
+                "no converter yet (docs/DATASETS.md section 5)")
     return None
 
 
@@ -386,7 +386,7 @@ def _known_source(root: str, files: List[str]) -> Optional[str]:
 def _guess_unknown(root: str, rep: Report):
     """Nothing in a known layout: say what the folder looks like instead."""
     rep.errors.append("no dataset in a format pretrain.py reads: expected manifest*.csv (video clips), or "
-                      "<split>/index.npz or <split>/<class>/<images> (images); see DATASETS.md")
+                      "<split>/index.npz or <split>/<class>/<images> (images); see docs/DATASETS.md")
     nested = _prepared_subfolders(root)
     if nested:
         rep.notes.append(f"prepared datasets one level down: {', '.join(n + '/' for n in nested)} -- point the "
@@ -403,7 +403,7 @@ def _guess_unknown(root: str, rep: Report):
         rep.notes.append("the folder is empty")
     if ext(_VIDEO_EXT):
         rep.notes.append(f"found video files (e.g. {ext(_VIDEO_EXT)[0]!r}): decode them into frames + a "
-                         "manifest (src/data/prepare_ssv2.py does this for SSv2; DATASETS.md, 'Video clips')")
+                         "manifest (src/data/prepare_ssv2.py does this for SSv2; docs/DATASETS.md, 'Video clips')")
     if ext(_IMAGE_EXT):
         top = [f for f in ext(_IMAGE_EXT) if os.sep not in f]
         rep.notes.append(f"found images (e.g. {ext(_IMAGE_EXT)[0]!r})" + (
@@ -412,7 +412,7 @@ def _guess_unknown(root: str, rep: Report):
                         "<split>/<class>/ folders or convert with src/data/prepare_imagenet.py"))
     if ext(".tar"):
         rep.notes.append(f"found tar files (e.g. {ext('.tar')[0]!r}): WebDataset/other tars aren't read "
-                         "directly; convert them (DATASETS.md)")
+                         "directly; convert them (docs/DATASETS.md)")
     if files and not (ext(_VIDEO_EXT) or ext(_IMAGE_EXT) or ext(".tar")):
         rep.notes.append(_contents(root, files))
 

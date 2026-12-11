@@ -31,7 +31,7 @@ net_arch: [256, 256]
 policy_frequency: 1           # actor (+ alpha) updated every N updates (then N times)
 autotune_alpha: true
 alpha: 0.001                  # initial entropy coefficient (fixed if autotune_alpha is false); keep
-                              #   alpha x log(n_actions) / (1 - gamma) << goal reward (RUNNING_EXPERIMENTS.md)
+                              #   alpha x log(n_actions) / (1 - gamma) << goal reward (docs/RUNNING_EXPERIMENTS.md)
 target_entropy_scale: 0.5     # target entropy = this x log(n_actions) (CleanRL's sac_atari: 0.89, which keeps
                               #   4 actions' training policy at ~50% on its best action)
 tau: 0.005                    # Polyak target update

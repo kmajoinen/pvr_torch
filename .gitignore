@@ -9,6 +9,7 @@ table*.txt
 figures/*
 recording/*
 *.png
+!docs/*.png
 *.pickle
 # configs
 Replica-Dataset

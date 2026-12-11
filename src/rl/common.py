@@ -6,7 +6,7 @@ aux losses (EncoderOptim), the wandb run (init_wandb) and saved encoders
 (encoder_record).
 
 What each setting means is documented where it's validated
-(src/encoder_config.py) and in RUNNING_EXPERIMENTS.md.
+(src/encoder_config.py) and in docs/RUNNING_EXPERIMENTS.md.
 """
 
 from dataclasses import dataclass
