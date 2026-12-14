@@ -409,9 +409,10 @@ layers remain available as their own encoder names (`resnet50_l3`,
   (the default otherwise) encodes each frame and joins the outputs; `diff`
   is PIE-G's: frames 2..k plus each one's difference from the previous
   frame. Fusion happens before the head, so a `linear` head sees all
-  frames. Augmentations treat a stack alike (same shift, same overlay
-  image); colour transforms need 3 channels, so they don't work with
-  stacks. SAC only: BC datasets hold single frames.
+  frames. Augmentations treat a stack alike: the same shift, the same
+  overlay image, and for colour transforms (`color_jitter`,
+  `random_grayscale`) the same draw applied to each frame. SAC only: BC
+  datasets hold single frames.
 - **`random_overlay`** — blends each frame with a natural image (SODA/SVEA).
   Needs `params.image_dir`, a folder of images such as Places365's
   validation set. This approximates DMC-GB's loader (used by SVEA and
