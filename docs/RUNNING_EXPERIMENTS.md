@@ -198,7 +198,7 @@ before every render (`_OwnGLContext`, `src/sac_utils.py`;
 | dm_control | `env.camera_id` (default 0) | index or name; cheetah and walker: `0`/`side`, `1`/`back`; `-1` is the free camera |
 | Meta-World | `env.kwargs.camera_name` (default `corner`) | `topview`, `corner`, `corner2`, `corner3`, `behindGripper`, `gripperPOV`; the corner cameras need `env.rotate_180=true`, `behindGripper` `false` |
 | Shadow Hand | `env.kwargs.default_camera_config` | a free camera: `distance`, `azimuth`, `elevation`, `lookat` (tuned per task, see above) |
-| Adroit | none | the env passes its own `default_camera_config` to MuJoCo, so passing one raises "multiple values"; changing the view needs a wrapper that edits `env.unwrapped.mujoco_renderer` after creation. Its model has two named cameras, `fixed` and `vil_camera` |
+| Adroit | `env.kwargs.camera_name` (or `camera_id`) | its named cameras, `fixed` and `vil_camera` (default: MuJoCo's free camera at distance 1.5, azimuth 90). A custom free-camera view needs a wrapper: Adroit passes its own `default_camera_config` to MuJoCo, so passing one raises "multiple values" |
 | navigation (`frames`) | none | first-person views only |
 
 A changed camera changes what the encoder sees, so runs with different
