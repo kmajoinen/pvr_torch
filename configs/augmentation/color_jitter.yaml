@@ -1,5 +1,5 @@
-# Per-sample colour jitter (kornia). Needs 3-channel input, so not usable
-# with frame-stacked inputs.
+# Per-sample colour jitter (kornia). With frame stacks, every frame of a
+# sample gets the same draw.
 name: color_jitter
 stage: rl
 params:

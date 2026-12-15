@@ -283,9 +283,46 @@ def test_rejects_uint8_and_hwc_input():
         aug(torch.zeros(32, 32, 3))
 
 
-def test_colour_transform_rejects_frame_stacked_input():
-    with pytest.raises(ValueError, match="frame_stack"):
-        make_augmentation("color_jitter")(torch.rand(2, 9, 32, 32))
+@pytest.mark.parametrize("name, params", [
+    ("color_jitter", {}),
+    ("color_jitter", {"p": 0.5}),
+    ("random_grayscale", {"p": 0.5}),
+])
+def test_colour_transform_shares_one_draw_across_a_frame_stack(name, params):
+    """A stack of k identical frames comes out as k identical frames (one
+    draw per sample, used for every frame), while different samples get
+    different draws."""
+    torch.manual_seed(0)
+    frame = torch.rand(8, 3, 16, 16)
+    out = make_augmentation(name, **params)(frame.repeat(1, 3, 1, 1))
+    assert out.shape == (8, 9, 16, 16)
+    a, b, c = out.split(3, dim=1)
+    assert torch.equal(a, b) and torch.equal(a, c)
+    changed = [not torch.allclose(a[i], frame[i]) for i in range(8)]
+    if name == "color_jitter" and "p" not in params:
+        assert all(changed)
+    else:
+        assert any(changed) and not all(changed)      # p=0.5: some samples untouched
+
+
+def test_colour_transform_on_a_stack_matches_the_single_frame_transform():
+    """Frame by frame, a stacked input gets exactly what each frame would get
+    alone with the same draw."""
+    aug = make_augmentation("color_jitter")
+    torch.manual_seed(1)
+    x = torch.rand(4, 6, 16, 16)
+    jitter = aug.inner.inner                        # input check -> per-frame wrapper -> kornia
+    torch.manual_seed(2)
+    out = aug(x)
+    torch.manual_seed(2)
+    params = jitter.forward_parameters(torch.Size((4, 3, 16, 16)))
+    for k in range(2):
+        assert torch.allclose(out[:, 3 * k:3 * k + 3], jitter(x[:, 3 * k:3 * k + 3], params=params), atol=1e-6)
+
+
+def test_colour_transform_rejects_non_rgb_channels():
+    with pytest.raises(ValueError, match="RGB"):
+        make_augmentation("color_jitter")(torch.rand(2, 4, 32, 32))
     # Geometric transforms are channel-agnostic.
     assert make_augmentation("random_shift")(torch.rand(2, 9, 32, 32)).shape == (2, 9, 32, 32)
 

@@ -313,10 +313,15 @@ def _kornia():
     return K
 
 
-class _RequireRGB(nn.Module):
-    """Colour transforms are defined on 3-channel RGB. With a frame-stacked
-    input (embedding=random, frame_stack > 1) the channel count is 3*k, which
-    kornia would reject with a less helpful error."""
+class _PerFrameRGB(nn.Module):
+    """Colour transforms are defined on 3-channel RGB. A frame-stacked input
+    (3*k channels: RL frame stacks, or pretrain.py's clips with
+    clip_augmentation=shared) gets the transform frame by frame, with one
+    random draw per sample shared by all its frames: the same brightness,
+    contrast, saturation and hue shift (or the same grayscale coin) on every
+    frame of a stack, as the geometric transforms share one shift or crop.
+    A stack whose frames were jittered differently would show colour changes
+    over time that the scene doesn't have."""
 
     def __init__(self, inner: nn.Module, name: str):
         super().__init__()
@@ -324,20 +329,21 @@ class _RequireRGB(nn.Module):
         self.name = name
 
     def forward(self, x):
-        if x.shape[1] != 3:
-            raise ValueError(
-                f"{self.name} needs 3-channel RGB input, got {x.shape[1]} "
-                "channels (frame_stack > 1?). Geometric transforms "
-                "(random_shift, horizontal_flip, random_erasing) work on any "
-                "channel count."
-            )
-        return self.inner(x)
+        n, c, h, w = x.shape
+        if c == 3:
+            return self.inner(x)
+        if c % 3:
+            raise ValueError(f"{self.name} needs RGB frames (3*k channels), got {c} channels")
+        params = self.inner.forward_parameters(torch.Size((n, 3, h, w)))
+        frames = x.view(n, c // 3, 3, h, w)
+        return torch.cat([self.inner(frames[:, k].contiguous(), params=params)
+                          for k in range(c // 3)], dim=1)
 
 
 @register_augmentation("color_jitter")
 def _color_jitter(brightness=0.4, contrast=0.4, saturation=0.2, hue=0.1, p=1.0):
     K = _kornia()
-    return _RequireRGB(
+    return _PerFrameRGB(
         K.ColorJitter(brightness=brightness, contrast=contrast,
                       saturation=saturation, hue=hue, p=p),
         "color_jitter",
@@ -348,7 +354,7 @@ def _color_jitter(brightness=0.4, contrast=0.4, saturation=0.2, hue=0.1, p=1.0):
 def _random_grayscale(p=0.2):
     # MoCo v2 / SimCLR: grayscale (replicated to 3 channels) with probability p.
     K = _kornia()
-    return _RequireRGB(K.RandomGrayscale(p=p), "random_grayscale")
+    return _PerFrameRGB(K.RandomGrayscale(p=p), "random_grayscale")
 
 
 @register_augmentation("gaussian_blur")
