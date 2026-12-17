@@ -145,7 +145,12 @@ Only `configs/env/*.yaml` files that have a `builder:` field work with
     `truncated` at once, with an all-black final frame. An adapter keeps only
     `truncated` and repeats the last frame, so the agent bootstraps through
     timeouts. MyWayHome ends only at the vest, so it logs
-    `eval/success_rate`; the other scenarios don't. ViZDoom writes `_vizdoom/` and `_vizdoom.ini` into the run
+    `eval/success_rate`; the other scenarios don't. Runs from before
+    2026-12-17 undercount it by about a quarter: the level ends one tic after
+    the vest's +1, so with `frame_skip: 4` the +1 often came a step before
+    the episode ended, and only a positive reward on the ending step counted.
+    Their `eval_eps/mean_reward` is unaffected: a failure returns −0.21 and a
+    success 0.79–1. ViZDoom writes `_vizdoom/` and `_vizdoom.ini` into the run
     directory.
   - `craftium_pixels.yaml` (`Craftium/Room-v0`). Craftium isn't on PyPI and
     its wheel pins `gymnasium==0.29.1`, so install it without dependencies

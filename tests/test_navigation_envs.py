@@ -122,13 +122,29 @@ def test_miniworld_state_matches_the_pixel_envs_episodes(miniworld):
     assert np.allclose(s.unwrapped.box.pos, p.unwrapped.box.pos)
 
 
+def _one_step_episodes(env, n):
+    out = []
+    for _ in range(n):
+        env.reset()
+        out.append(env.step(0)[-1]["success"])
+    return out
+
+
 def test_success_is_reaching_the_goal():
     env = _GoalSuccess(_Stub(_OUTCOMES))                         # MiniWorld, MyWayHome: a positive reward
-    env.reset()
-    assert [env.step(0)[-1]["success"] for _ in _OUTCOMES] == [False, False, True, False, False, True]
+    assert _one_step_episodes(env, len(_OUTCOMES)) == [False, False, True, False, False, True]
     env = _GoalSuccess(_Stub(_OUTCOMES), any_reward=True)        # Craftium Room: -1 on that step too
+    assert _one_step_episodes(env, len(_OUTCOMES)) == [False, False, True, True, True, True]
+
+
+def test_success_counts_a_goal_reward_paid_before_the_ending_step():
+    # MyWayHome: the vest's +1 on the last tic of a step, the level's end on the next step's first tic.
+    env = _GoalSuccess(_Stub([(-0.0004, False, False), (0.9996, False, False), (-0.0001, True, False),
+                              (-0.0004, False, False), (-0.0001, True, False)]))
     env.reset()
-    assert [env.step(0)[-1]["success"] for _ in _OUTCOMES] == [False, False, True, True, True, True]
+    assert [env.step(0)[-1]["success"] for _ in range(3)] == [False, False, True]
+    env.reset()                                                  # a new episode forgets the last one's reward
+    assert [env.step(0)[-1]["success"] for _ in range(2)] == [False, False]
     for env_id in ("MiniWorld-FourRooms-v0", "VizdoomMyWayHome-v1", "Craftium/Room-v0", "Craftium/SmallRoom-v0"):
         success = _success_fn_for(env_id)
         assert success([{"success": False}, {"success": True}]) == 1.0

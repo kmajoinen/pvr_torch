@@ -132,17 +132,28 @@ class _GoalSuccess(gym.Wrapper):
     terminated and truncated. MiniWorld's
     navigation tasks and ViZDoom's MyWayHome pay a positive reward on that
     step, which is also required (a MiniWorld task where the episode can end
-    otherwise pays nothing). Craftium's Room and SmallRoom pay -1 there as on
-    every other step: any_reward=True. Wraps the adapters, so it sees their
-    corrected flags (ViZDoom reports timeouts as terminated too)."""
+    otherwise pays nothing). The positive reward may come on an earlier step
+    of the episode than the one that ends it: MyWayHome ends one tic after
+    the vest's +1, so when the pickup falls on the last tic of a frame_skip
+    step, the episode ends on the next step, which pays only the living
+    penalty (about a quarter of its successes at frame_skip 4). Craftium's
+    Room and SmallRoom pay -1 there as on every other step: any_reward=True.
+    Wraps the adapters, so it sees their corrected flags (ViZDoom reports
+    timeouts as terminated too)."""
 
     def __init__(self, env, any_reward: bool = False):
         super().__init__(env)
         self.any_reward = any_reward
+        self._paid = False                     # a positive reward so far this episode
+
+    def reset(self, **kwargs):
+        self._paid = False
+        return self.env.reset(**kwargs)
 
     def step(self, action):
         obs, reward, terminated, truncated, info = self.env.step(action)
-        hit = terminated and (self.any_reward or reward > 0)
+        self._paid = self._paid or reward > 0
+        hit = terminated and (self.any_reward or self._paid)
         return obs, reward, terminated, truncated, {**info, "success": bool(hit)}
 
 
